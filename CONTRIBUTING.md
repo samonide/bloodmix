@@ -1,6 +1,6 @@
 # Contributing
 
-Contributions, bug reports, and parity fixes are welcome. `bloodmix` currently targets **Linux x86_64** with Blood `0.0.23` and `clang` 19 or newer. See [docs/install.md](docs/install.md) for setup details.
+Contributions, bug reports, and parity fixes are welcome. `bloodmix` is tested on **Linux x86_64**, **Linux ARM64**, and **macOS 15 (Apple silicon)** with Blood `0.0.23` and `clang` 19 or newer on Linux (stock `clang` on macOS 15). Windows and Intel Mac are untested. See [docs/install.md](docs/install.md) for setup details.
 
 ## Build
 

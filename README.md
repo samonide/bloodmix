@@ -4,7 +4,7 @@ Pack a whole code repository into one AI-ready file, fast.
 
 `bloodmix` is a single-binary port of [Repomix](https://github.com/yamadashy/repomix) 1.19.0 (MIT) written in the [Blood](https://github.com/anomalyco/blood) programming language, with a small C23 helper (`c_src/bloodmix_native.c`) for embedded lookup tables and safe atomic writes.
 
-If you paste code into Claude, ChatGPT, or Gemini, Repomix turns a repository into a single XML, Markdown, JSON, or plain-text file with token counts and secret scanning. `bloodmix` keeps the same output formats, flags, and 27 secretlint rules while using much less time and memory on Linux x86_64.
+If you paste code into Claude, ChatGPT, or Gemini, Repomix turns a repository into a single XML, Markdown, JSON, or plain-text file with token counts and secret scanning. `bloodmix` keeps the same output formats, flags, and 27 secretlint rules while using much less time and memory on Linux (x86_64, ARM64) and macOS (Apple silicon).
 
 ## Example output
 
@@ -43,7 +43,13 @@ Adds two numbers.
 
 ## Speed (secret check ON for both tools)
 
-Numbers vary by hardware and repository shape. **81x is the top end on a large multi-file repo with 16 threads, not typical.**
+Numbers vary widely by hardware, core count, repository shape, and flags. **81x is the top end on a large multi-file repo with 16 threads, not typical, and smaller runners are not guaranteed 10x.**
+
+### Standard CI runners (single runs, 5 option sets per project, byte-identical to Repomix 1.19.0)
+
+- **Linux x86_64 (2 cores):** about **4x to 29x faster** across 24 public projects (120/120 outputs byte-identical).
+- **Linux ARM64 (Ubuntu 24.04):** about **4x to 18x faster** across `react`, `tokio`, and `curl` (15/15 outputs byte-identical).
+- **macOS 15 Apple silicon (stock `clang`):** about **3x to 28x faster** across `flask`, `zod`, `vite`, `react`, `tokio`, and `curl` (30/30 outputs byte-identical).
 
 ### 16-thread Linux PC (`bloodmix` vs `repomix 1.19.0`, median wall time)
 
@@ -72,7 +78,7 @@ Full method, machine specs, and reproduction steps: [docs/benchmarks.md](docs/be
 
 ## Install
 
-Linux x86_64 only so far. Requires Blood `0.0.23` and `clang` 19 or newer.
+Tested on Linux x86_64 (Arch, Fedora, Debian 13, Ubuntu 24.04 and 26.04), Linux ARM64 (Ubuntu 24.04), and macOS 15 on Apple silicon. Windows and Intel Mac are untested. Requires Blood `0.0.23` and `clang` 19 or newer on Linux (stock `clang` works on macOS 15).
 
 ```bash
 # 1. Install Blood (review the script before running)
@@ -122,7 +128,7 @@ Full flag reference, config files, and ignore rules: [docs/usage.md](docs/usage.
 
 `bloodmix` is not a full replacement for Repomix yet. Unsupported flags exit non-zero with a clear error:
 
-- **Linux x86_64 only so far** (no macOS, ARM, or Windows testing yet).
+- **Windows and Intel Mac are untested** (tested on Linux x86_64, Linux ARM64, and macOS 15 Apple silicon).
 - **No `--compress`** (tree-sitter code compression).
 - **No MCP server** (`--mcp`, `--sandbox`), **watch mode** (`-w/--watch`), or **skill generation** (`--skill-generate`, `-f/--force`).
 - **No JS/TS config files** (`repomix.config.{js,mjs,cjs,ts,mts,cts}`). Use JSON, JSONC, or JSON5.

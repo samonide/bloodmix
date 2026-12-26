@@ -48,8 +48,17 @@ Token totals:
 | `rails` | 0.574 s | 6.233 s | 11x |
 | `numpy` | 0.460 s | 4.765 s | 10x |
 
+## Standard CI runners (single runs)
+
+Measured on standard GitHub runners against Repomix 1.19.0, 5 option sets per project, single runs (not medians). Speedups vary by project and flags, so do not expect 81x or a guaranteed 10x on smaller machines:
+
+- **Linux x86_64 (2 cores):** 24 public projects, 120/120 outputs byte-identical, about **4x to 29x faster**. Builds verified on Arch, Fedora, Debian 13, Ubuntu 24.04, and Ubuntu 26.04.
+- **Linux ARM64 (Ubuntu 24.04, `clang-19`):** `react`, `tokio`, and `curl`, 15/15 outputs byte-identical, about **4x to 18x faster**.
+- **macOS 15 Apple silicon (stock `clang`):** `flask`, `zod`, `vite`, `react`, `tokio`, and `curl`, 30/30 outputs byte-identical, about **3x to 28x faster**.
+
 ## Verification checks
 
+- **Edge cases (36 cases):** tested across Linux x86_64, Linux ARM64, and macOS 15 Apple silicon; only `no_commits` differs (where Repomix itself fails on a Git repo with no commits).
 - **4-core cloud machine:** 14 public projects packed 3 ways, 42 of 42 outputs byte-identical to Repomix 1.19.0.
 - **Options matrix:** 92 option combinations produced identical files.
 - **16-thread PC:** 12 big projects byte-identical with and without `--remove-comments`.

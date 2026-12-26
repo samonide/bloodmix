@@ -15,12 +15,107 @@ pub struct DiscoverOptions {
 pub struct DiscoverResult {
     /// Included file paths (relative to `root_dir`, POSIX `/`).
     pub files: Vec<str>
+    /// Subset of `files` whose filesystem name had invalid UTF-8 bytes (decoded lossily with U+FFFD).
+    /// Callers must list these in the directory tree but NEVER open/read them from disk.
+    pub lossy_files: Vec<str>
     /// All non-ignored files in the repo (populated when `include_patterns` is non-empty for `--include-full-directory-structure`).
     pub all_repo_files: Vec<str>
     /// Empty non-ignored directory paths (relative to `root_dir`, POSIX `/`).
     pub empty_dirs: Vec<str>
     /// All non-ignored directory paths (for `--include-full-directory-structure`).
     pub all_dirs: Vec<str>
+}
+
+priv struct RawDirEntry {
+    pub name: str
+    pub kind: std.sys.FileKind
+    pub lossy: bool
+}
+
+/// Returns `true` if a directory-listing `IoKind` should be skipped rather than failing the scan:
+/// only ENOENT (2), ENOTDIR (20), ELOOP (40 Linux / 62 macOS), and ENAMETOOLONG (36 Linux / 63 macOS),
+/// matching Repomix. All other errors (EACCES/EPERM, EIO, ENOMEM, etc.) propagate and fail the scan.
+pub fn is_skippable_dir_io_error(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.NotFound => true
+        std.sys.IoKind.Other { code } =>
+            code == 2i32 || code == 20i32 || code == 36i32 || code == 40i32 || code == 62i32 || code == 63i32
+        _ => false
+    }
+}
+
+priv fn list_dir_raw(dir: str) -> Vec<RawDirEntry> needs { NativeAssets } fails { std.sys.IoError } {
+    let cap: u64 = 16384u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0u64..cap { buf.push(0u8) }
+    let need: u64 = 0u64
+    let fitted: bool = false
+    for _ in 0u64..8u64 {
+        let n: i64 = NativeAssets.list_dir(dir, mut buf.items.slice_mut(0u64, cap))
+        if n < 0i64 {
+            let code: i64 = -n
+            let kind: std.sys.IoKind = if code == 13i64 || code == 1i64 {
+                std.sys.IoKind.Denied
+            } else {
+                std.sys.IoKind.Other { code: code.to_i32() }
+            }
+            fail std.sys.IoError { path: dir.clone(), kind }
+        }
+        need = n.to_u64()
+        if need <= cap {
+            fitted = true
+            break
+        }
+        let next_cap: u64 = if need > cap * 2u64 { need + 16384u64 } else { cap * 2u64 }
+        cap = next_cap
+        buf = Vec.with_capacity<u8>(cap)
+        for _ in 0u64..cap { buf.push(0u8) }
+    }
+    if !fitted {
+        fail std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 12i32 } }
+    }
+    let out: Vec<RawDirEntry> = []
+    let pos: u64 = 0u64
+    while pos + 4u64 <= need {
+        let kb: u8 = buf[pos]
+        let lb: u8 = buf[pos + 1u64]
+        let elen: u64 = buf[pos + 2u64].to_u64() | (buf[pos + 3u64].to_u64() << 8u64)
+        pos += 4u64
+        if pos + elen > need { break }
+        let name_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(elen)
+        for k in 0u64..elen {
+            name_bytes.push_byte(buf[pos + k])
+        }
+        pos += elen
+        let nm: str = name_bytes.to_str() catch { std.Malformed { .. } => continue }
+        let kind: std.sys.FileKind = if kb == 1u8 {
+            std.sys.FileKind.File
+        } else if kb == 2u8 {
+            std.sys.FileKind.Dir
+        } else if kb == 3u8 {
+            std.sys.FileKind.Symlink
+        } else {
+            std.sys.FileKind.Other
+        }
+        out.push(RawDirEntry { name: nm, kind, lossy: lb != 0u8 })
+    }
+    move out
+}
+
+priv fn merge_lossy_files(mut files: Vec<str>, lossy_raw: [str]) -> Vec<str> {
+    if lossy_raw.len == 0u64 { return [] }
+    let real_set: Set<str> = Set.new()
+    for f in files { real_set.insert(f.clone()) }
+    let seen_lossy: Set<str> = Set.new()
+    let kept: Vec<str> = []
+    for lf in lossy_raw {
+        if !real_set.contains(lf) && !seen_lossy.contains(lf) {
+            seen_lossy.insert(lf.clone())
+            files.push(lf.clone())
+            kept.push(lf.clone())
+        }
+    }
+    move kept
 }
 
 priv fn is_git_worktree_ref(root_dir: str) -> bool needs { std.sys.Fs } {
@@ -328,7 +423,7 @@ priv fn is_include_base_prefix(rel: str, include_bases: [str]) -> bool {
 }
 
 priv struct CachedDir {
-    pub entries: Vec<std.sys.DirEntry>
+    pub entries: Vec<RawDirEntry>
     /// Child dir index in `cached_dirs` corresponding to each entry (or `0u64` if not a descended dir).
     pub child_idx: Vec<u64>
 }
@@ -366,7 +461,7 @@ priv fn collect_ignore_files(
     mut cached: Vec<CachedDir>,
     move seed_stack: Vec<IgnoreSearchFrame>,
     move seed_cidxs: Vec<u64>,
-) -> (Vec<PrunedDir>, Vec<PrunedFile>) needs { std.sys.Fs } fails { std.sys.IoError, RxLimitError } {
+) -> (Vec<PrunedDir>, Vec<PrunedFile>) needs { std.sys.Fs, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     let pruned_dirs: Vec<PrunedDir> = []
     let pruned_files: Vec<PrunedFile> = []
     let has_abs: bool = search_neg_abs_entry.matchers.len() > 0u64
@@ -394,9 +489,9 @@ priv fn collect_ignore_files(
             0u64
         }
         if frame.depth > walk.MAX_DEPTH { continue }
-        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(frame.abs_dir) catch {
+        let entries: Vec<RawDirEntry> = list_dir_raw(frame.abs_dir) catch {
             std.sys.IoError { path, kind } => {
-                if kind is std.sys.IoKind.Denied {
+                if !is_skippable_dir_io_error(kind) {
                     fail std.sys.IoError { path, kind }
                 }
                 continue
@@ -406,8 +501,9 @@ priv fn collect_ignore_files(
         let c_idxs: Vec<u64> = if save_cache { Vec.with_capacity<u64>(n_entries) } else { [] }
         for i in 0u64..n_entries {
             let nm: str = entries[i].name
+            let is_lossy: bool = entries[i].lossy
             let next_cidx: u64 = 0u64
-            if nm != "." && nm != ".." {
+            if nm != "." && nm != ".." && !is_lossy {
                 let kind: std.sys.FileKind = entries[i].kind
                 match kind {
                     std.sys.FileKind.Dir => {
@@ -540,7 +636,7 @@ priv fn build_prepared_search(
     include_override: [str],
     use_override: bool,
     want_cache: bool,
-) -> PreparedSearch needs { std.sys.Fs } fails { std.sys.IoError, RxLimitError } {
+) -> PreparedSearch needs { std.sys.Fs, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     let abs_root: str = std.sys.Fs.resolve(root_dir) catch { std.sys.IoError { .. } => root_dir.clone() }
     let ctx: IgnoreContext = prepare_ignore_context(root_dir, opts)
 
@@ -819,10 +915,42 @@ priv struct ParSubtree {
     pub pruned_dirs: Vec<PrunedDir>
     pub pruned_files: Vec<PrunedFile>
     pub out_files: Vec<str>
-    pub denied_path: str
+    pub out_lossy_files: Vec<str>
+    pub io_err_path: str
+    pub io_err_denied: bool
+    pub io_err_code: i32
     pub limit_err: str
     pub skip_collect: bool
     pub skip: bool
+}
+
+priv fn record_par_io_error(mut task: ParSubtree, path: str, kind: std.sys.IoKind) {
+    task.io_err_path = path.clone()
+    match kind {
+        std.sys.IoKind.Denied => {
+            task.io_err_denied = true
+            task.io_err_code = 13i32
+        }
+        std.sys.IoKind.Other { code } => {
+            task.io_err_denied = false
+            task.io_err_code = code
+        }
+        _ => {
+            task.io_err_denied = false
+            task.io_err_code = 5i32
+        }
+    }
+}
+
+priv fn rethrow_par_io_error(task: view ParSubtree) fails { std.sys.IoError } {
+    if !task.io_err_path.is_empty() {
+        let k: std.sys.IoKind = if task.io_err_denied {
+            std.sys.IoKind.Denied
+        } else {
+            std.sys.IoKind.Other { code: task.io_err_code }
+        }
+        fail std.sys.IoError { path: task.io_err_path.clone(), kind: k }
+    }
 }
 
 priv fn par_walk_subtree(
@@ -835,7 +963,7 @@ priv fn par_walk_subtree(
     neg_abs_entry: view FgPatternSet,
     has_neg_abs: bool,
     deferred_ignore: [str],
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, NativeAssets } {
     if task.skip {
         task.cached = []
         return
@@ -863,7 +991,7 @@ priv fn par_walk_subtree_inner(
     neg_abs_entry: view FgPatternSet,
     has_neg_abs: bool,
     deferred_ignore: [str],
-) needs { std.sys.Fs } fails { RxLimitError } {
+) needs { std.sys.Fs, NativeAssets } fails { RxLimitError } {
     let has_deferred: bool = deferred_ignore.len > 0u64
     let has_cache: bool = task.cached.len() > 0u64
     let stack: Vec<WalkFrame> = []
@@ -877,13 +1005,13 @@ priv fn par_walk_subtree_inner(
         let frame: WalkFrame = stack.pop() catch { std.NotFound { .. } => break }
         if frame.depth >= walk.MAX_DEPTH { continue }
         let use_dir_cache: bool = has_cache && frame.abs_dir.is_empty()
-        let entries_live: Vec<std.sys.DirEntry> = if use_dir_cache {
+        let entries_live: Vec<RawDirEntry> = if use_dir_cache {
             []
         } else {
-            std.sys.Fs.list(frame.abs_dir) catch {
+            list_dir_raw(frame.abs_dir) catch {
                 std.sys.IoError { path, kind } => {
-                    if kind is std.sys.IoKind.Denied {
-                        task.denied_path = path
+                    if !is_skippable_dir_io_error(kind) {
+                        record_par_io_error(mut task, path, kind)
                         task.cached = []
                         return
                     }
@@ -909,9 +1037,15 @@ priv fn par_walk_subtree_inner(
             } else {
                 entries_live[i].kind
             }
+            let is_lossy: bool = if use_dir_cache {
+                task.cached[frame.cache_idx].entries[i].lossy
+            } else {
+                entries_live[i].lossy
+            }
             let rel: str = join_rel(frame.rel_dir, nm)
             match kind {
                 std.sys.FileKind.Dir => {
+                    if is_lossy { continue }
                     if neg_depth.matches_raw(rel, nm)? { continue }
                     let rel_slash: str = "${rel}/"
                     if matcher.ignores_dir_in_dir_ro(rel, rel_slash, nm, dir_bids.view_of())? { continue }
@@ -958,7 +1092,11 @@ priv fn par_walk_subtree_inner(
                     {
                         continue
                     }
-                    task.out_files.push(rel)
+                    if is_lossy {
+                        task.out_lossy_files.push(rel)
+                    } else {
+                        task.out_files.push(rel)
+                    }
                 }
                 _ => {}
             }
@@ -1019,14 +1157,14 @@ priv fn par_collect_check_ignore_file(
 priv fn try_discover_parallel(
     root_dir: str,
     opts: view DiscoverOptions,
-) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     try_discover_parallel_min(root_dir, opts, 8u64)?
 }
 
 pub fn discover_parallel_forced(
     root_dir: str,
     opts: view DiscoverOptions,
-) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     try_discover_parallel_min(root_dir, opts, 0u64)?
 }
 
@@ -1034,7 +1172,7 @@ priv fn try_discover_parallel_min(
     root_dir: str,
     opts: view DiscoverOptions,
     min_tasks: u64,
-) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     let abs_root: str = std.sys.Fs.resolve(root_dir) catch { std.sys.IoError { .. } => root_dir.clone() }
     let ctx: IgnoreContext = prepare_ignore_context(root_dir, opts)
     let search_ig_base: Vec<str> = gl_convert_ignore_for_ignore_file_search(
@@ -1097,9 +1235,9 @@ priv fn try_discover_parallel_min(
     }
 
     // List root_dir and expand depth-1 directories into depth-2 parallel subtree tasks.
-    let root_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root_dir) catch {
+    let root_entries: Vec<RawDirEntry> = list_dir_raw(root_dir) catch {
         std.sys.IoError { path, kind } => {
-            if kind is std.sys.IoKind.Denied {
+            if !is_skippable_dir_io_error(kind) {
                 fail std.sys.IoError { path, kind }
             }
             return .None
@@ -1110,24 +1248,28 @@ priv fn try_discover_parallel_min(
     let child_files: Vec<LoadedIgnoreFile> = []
     let top_pruned_dirs: Vec<PrunedDir> = []
     let top_pruned_files: Vec<PrunedFile> = []
-    let top_files: Vec<(str, str)> = [] // (rel, leaf) for root + depth-1 files
+    let top_files: Vec<(str, str, bool)> = [] // (rel, leaf, lossy) for root + depth-1 files
     let d1_dirs: Vec<(str, str)> = []   // (rel, leaf) for non-pruned depth-1 dirs
     let tasks: Vec<ParSubtree> = []
 
     for i in 0u64..root_entries.len() {
         let nm: str = root_entries[i].name
         if nm == "." || nm == ".." { continue }
+        let r_lossy: bool = root_entries[i].lossy
         match root_entries[i].kind {
             std.sys.FileKind.File => {
-                top_files.push((nm.clone(), nm.clone()))
-                par_collect_check_ignore_file(
-                    root_dir, "", nm, opts,
-                    search_neg_entry, search_neg_abs_entry, has_search_abs,
-                    has_root_prune, rp_entry, rp_abs_entry, has_rp_abs,
-                    abs_root, has_known_root_gi, mut root_extra_files, mut top_pruned_files,
-                )?
+                top_files.push((nm.clone(), nm.clone(), r_lossy))
+                if !r_lossy {
+                    par_collect_check_ignore_file(
+                        root_dir, "", nm, opts,
+                        search_neg_entry, search_neg_abs_entry, has_search_abs,
+                        has_root_prune, rp_entry, rp_abs_entry, has_rp_abs,
+                        abs_root, has_known_root_gi, mut root_extra_files, mut top_pruned_files,
+                    )?
+                }
             }
             std.sys.FileKind.Dir => {
+                if r_lossy { continue }
                 let d1_abs: str = std.path.join(root_dir, nm)
                 if search_neg_depth.matches_raw(nm, nm)? {
                     tasks.push(ParSubtree {
@@ -1141,7 +1283,10 @@ priv fn try_discover_parallel_min(
                         pruned_dirs: []
                         pruned_files: []
                         out_files: []
-                        denied_path: ""
+                        out_lossy_files: []
+                        io_err_path: ""
+                        io_err_denied: false
+                        io_err_code: 0i32
                         limit_err: ""
                         skip_collect: true
                         skip: false
@@ -1155,9 +1300,9 @@ priv fn try_discover_parallel_min(
                     continue
                 }
                 d1_dirs.push((nm.clone(), nm.clone()))
-                let d1_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(d1_abs) catch {
+                let d1_entries: Vec<RawDirEntry> = list_dir_raw(d1_abs) catch {
                     std.sys.IoError { path, kind } => {
-                        if kind is std.sys.IoKind.Denied {
+                        if !is_skippable_dir_io_error(kind) {
                             fail std.sys.IoError { path, kind }
                         }
                         continue
@@ -1166,18 +1311,22 @@ priv fn try_discover_parallel_min(
                 for j in 0u64..d1_entries.len() {
                     let cnm: str = d1_entries[j].name
                     if cnm == "." || cnm == ".." { continue }
+                    let c_lossy: bool = d1_entries[j].lossy
                     let crel: str = "${nm}/${cnm}"
                     match d1_entries[j].kind {
                         std.sys.FileKind.File => {
-                            top_files.push((crel, cnm.clone()))
-                            par_collect_check_ignore_file(
-                                d1_abs, nm, cnm, opts,
-                                search_neg_entry, search_neg_abs_entry, has_search_abs,
-                                has_root_prune, rp_entry, rp_abs_entry, has_rp_abs,
-                                abs_root, has_known_root_gi, mut d1_files, mut top_pruned_files,
-                            )?
+                            top_files.push((crel, cnm.clone(), c_lossy))
+                            if !c_lossy {
+                                par_collect_check_ignore_file(
+                                    d1_abs, nm, cnm, opts,
+                                    search_neg_entry, search_neg_abs_entry, has_search_abs,
+                                    has_root_prune, rp_entry, rp_abs_entry, has_rp_abs,
+                                    abs_root, has_known_root_gi, mut d1_files, mut top_pruned_files,
+                                )?
+                            }
                         }
                         std.sys.FileKind.Dir => {
+                            if c_lossy { continue }
                             let d2_abs: str = std.path.join(d1_abs, cnm)
                             if search_neg_depth.matches_raw(crel, cnm)? {
                                 tasks.push(ParSubtree {
@@ -1191,7 +1340,10 @@ priv fn try_discover_parallel_min(
                                     pruned_dirs: []
                                     pruned_files: []
                                     out_files: []
-                                    denied_path: ""
+                                    out_lossy_files: []
+                                    io_err_path: ""
+                        io_err_denied: false
+                        io_err_code: 0i32
                                     limit_err: ""
                                     skip_collect: true
                                     skip: false
@@ -1215,7 +1367,10 @@ priv fn try_discover_parallel_min(
                                 pruned_dirs: []
                                 pruned_files: []
                                 out_files: []
-                                denied_path: ""
+                                out_lossy_files: []
+                                io_err_path: ""
+                        io_err_denied: false
+                        io_err_code: 0i32
                                 limit_err: ""
                                 skip_collect: false
                                 skip: false
@@ -1254,8 +1409,8 @@ priv fn try_discover_parallel_min(
                 mut chunk[k].loaded, mut chunk[k].cached, move s_stack, move s_cidxs,
             ) catch {
                 std.sys.IoError { path, kind } => {
-                    if kind is std.sys.IoKind.Denied {
-                        chunk[k].denied_path = path
+                    if !is_skippable_dir_io_error(kind) {
+                        record_par_io_error(mut chunk[k], path, kind)
                     }
                     let epd: Vec<PrunedDir> = []
                     let epf: Vec<PrunedFile> = []
@@ -1274,9 +1429,7 @@ priv fn try_discover_parallel_min(
     }
 
     for k in 0u64..n_tasks {
-        if !tasks[k].denied_path.is_empty() {
-            fail std.sys.IoError { path: tasks[k].denied_path.clone(), kind: std.sys.IoKind.Denied }
-        }
+        rethrow_par_io_error(tasks[k])?
         if !tasks[k].limit_err.is_empty() {
             fail RxLimitError { msg: tasks[k].limit_err.clone() }
         }
@@ -1388,7 +1541,10 @@ priv fn try_discover_parallel_min(
                     pruned_dirs: []
                     pruned_files: []
                     out_files: []
-                    denied_path: ""
+                    out_lossy_files: []
+                    io_err_path: ""
+                        io_err_denied: false
+                        io_err_code: 0i32
                     limit_err: ""
                     skip_collect: false
                     skip: false
@@ -1409,7 +1565,10 @@ priv fn try_discover_parallel_min(
                     pruned_dirs: []
                     pruned_files: []
                     out_files: []
-                    denied_path: ""
+                    out_lossy_files: []
+                    io_err_path: ""
+                        io_err_denied: false
+                        io_err_code: 0i32
                     limit_err: ""
                     skip_collect: true
                     skip: false
@@ -1429,7 +1588,10 @@ priv fn try_discover_parallel_min(
                 pruned_dirs: []
                 pruned_files: []
                 out_files: []
-                denied_path: ""
+                out_lossy_files: []
+                io_err_path: ""
+                        io_err_denied: false
+                        io_err_code: 0i32
                 limit_err: ""
                 skip_collect: true
                 skip: false
@@ -1497,10 +1659,12 @@ priv fn try_discover_parallel_min(
 
     // Filter root + depth-1 files on main thread.
     let files: Vec<str> = Vec.with_capacity<str>(1024u64)
+    let lossy_raw: Vec<str> = []
     let has_deferred: bool = ctx.deferred_ignore.len() > 0u64
     for i in 0u64..top_files.len() {
         let rel: str = top_files[i].0
         let nm: str = top_files[i].1
+        let is_lossy: bool = top_files[i].2
         let pr: str = dir_parent_of(rel)
         if !pr.is_empty() && ignored_d1.contains(pr) { continue }
         if neg_entry.matches_entry(rel, nm, false)? { continue }
@@ -1515,7 +1679,11 @@ priv fn try_discover_parallel_min(
         {
             continue
         }
-        files.push(rel.clone())
+        if is_lossy {
+            lossy_raw.push(rel.clone())
+        } else {
+            files.push(rel.clone())
+        }
     }
 
     // Parallel walk + parallel cache drop across all tasks.
@@ -1528,18 +1696,20 @@ priv fn try_discover_parallel_min(
         }
     }
     for k in 0u64..n_all_tasks {
-        if !tasks[k].denied_path.is_empty() {
-            fail std.sys.IoError { path: tasks[k].denied_path.clone(), kind: std.sys.IoKind.Denied }
-        }
+        rethrow_par_io_error(tasks[k])?
         if !tasks[k].limit_err.is_empty() {
             fail RxLimitError { msg: tasks[k].limit_err.clone() }
         }
         for f in tasks[k].out_files.view_of() {
             files.push(f.clone())
         }
+        for lf in tasks[k].out_lossy_files.view_of() {
+            lossy_raw.push(lf.clone())
+        }
     }
 
-    .Some(DiscoverResult { files, all_repo_files: [], empty_dirs: [], all_dirs: [] })
+    let lossy_files: Vec<str> = merge_lossy_files(mut files, lossy_raw.view_of())
+    .Some(DiscoverResult { files, lossy_files, all_repo_files: [], empty_dirs: [], all_dirs: [] })
 }
 
 priv struct WalkFrame {
@@ -1550,7 +1720,7 @@ priv struct WalkFrame {
 }
 
 /// Discovers non-ignored files (and optionally empty/all dirs) under `root_dir`.
-pub fn discover_with_options(root_dir: str, opts: DiscoverOptions, collect_full_tree: bool) -> DiscoverResult needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+pub fn discover_with_options(root_dir: str, opts: DiscoverOptions, collect_full_tree: bool) -> DiscoverResult needs { std.sys.Fs, std.tasks.Tasks, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     if !opts.include_empty_directories && !collect_full_tree && opts.include_patterns.len() == 0u64 {
         if try_discover_parallel(root_dir, opts)? is .Some(par_res) {
             return par_res
@@ -1559,11 +1729,13 @@ pub fn discover_with_options(root_dir: str, opts: DiscoverOptions, collect_full_
     discover_sequential_only(root_dir, opts, collect_full_tree)?
 }
 
-pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_full_tree: bool) -> DiscoverResult needs { std.sys.Fs } fails { std.sys.IoError, RxLimitError } {
+pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_full_tree: bool) -> DiscoverResult needs { std.sys.Fs, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     let ps: PreparedSearch = build_prepared_search(root_dir, opts, [], false, true)?
     let use_cache: bool = ps.has_root_include && ps.cached_dirs.len() > 0u64
     let files: Vec<str> = Vec.with_capacity<str>(1024u64)
+    let lossy_raw: Vec<str> = []
     let all_repo_files: Vec<str> = []
+    let all_repo_lossy_raw: Vec<str> = []
     let all_dirs: Vec<str> = []
     let has_deferred: bool = ps.deferred_ignore.len() > 0u64
 
@@ -1579,12 +1751,12 @@ pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_fu
         let frame: WalkFrame = stack.pop() catch { std.NotFound { .. } => break }
         if frame.depth >= walk.MAX_DEPTH { continue }
         let use_dir_cache: bool = use_cache && frame.abs_dir.is_empty()
-        let entries_live: Vec<std.sys.DirEntry> = if use_dir_cache {
+        let entries_live: Vec<RawDirEntry> = if use_dir_cache {
             []
         } else {
-            std.sys.Fs.list(frame.abs_dir) catch {
+            list_dir_raw(frame.abs_dir) catch {
                 std.sys.IoError { path, kind } => {
-                    if kind is std.sys.IoKind.Denied {
+                    if !is_skippable_dir_io_error(kind) {
                         fail std.sys.IoError { path, kind }
                     }
                     continue
@@ -1613,9 +1785,15 @@ pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_fu
             } else {
                 entries_live[i].kind
             }
+            let is_lossy: bool = if use_dir_cache {
+                ps.cached_dirs[frame.cache_idx].entries[i].lossy
+            } else {
+                entries_live[i].lossy
+            }
             let rel: str = join_rel(frame.rel_dir, nm)
             match kind {
                 std.sys.FileKind.Dir => {
+                    if is_lossy { continue }
                     // When `--include` narrows task bases (e.g. `{a,b}/**`), `fast-glob` starts
                     // traversal inside each base and does NOT run DeepFilter on the base dir itself.
                     let protect_base: bool = !ps.has_root_include
@@ -1711,14 +1889,18 @@ pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_fu
                         rel_ignored = true
                     }
                     if !rel_ignored && collect_full_tree {
-                        all_repo_files.push(rel.clone())
+                        if is_lossy {
+                            all_repo_lossy_raw.push(rel.clone())
+                        } else {
+                            all_repo_files.push(rel.clone())
+                        }
                     }
                     if !ps.has_trailing_slash_static_include && rel_ignored {
                         continue
                     }
                     if !ps.has_include {
                         if !rel_ignored {
-                            files.push(rel)
+                            if is_lossy { lossy_raw.push(rel) } else { files.push(rel) }
                         }
                     } else {
                         let matched_static: bool = false
@@ -1741,12 +1923,12 @@ pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_fu
                                     cand_ignored = true
                                 }
                                 if !cand_ignored && ps.pos_entry.matches_entry(match_p, nm, false)? {
-                                    files.push(cand)
+                                    if is_lossy { lossy_raw.push(cand) } else { files.push(cand) }
                                     matched_static = true
                                     break
                                 }
                             } else if !rel_ignored && ps.pos_entry.matches_entry(match_p, nm, false)? {
-                                files.push(cand)
+                                if is_lossy { lossy_raw.push(cand) } else { files.push(cand) }
                                 matched_static = true
                                 break
                             }
@@ -1765,12 +1947,12 @@ pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_fu
                                     }
                                     let match_p: str = fg_remove_leading_dot_segment(cand)
                                     if ps.pos_entry.matches_entry(match_p, nm, false)? {
-                                        files.push(cand)
+                                        if is_lossy { lossy_raw.push(cand) } else { files.push(cand) }
                                         break
                                     }
                                 }
                             } else if ps.has_root_include && ps.pos_entry.matches_entry(rel, nm, false)? {
-                                files.push(rel)
+                                if is_lossy { lossy_raw.push(rel) } else { files.push(rel) }
                             }
                         }
                     }
@@ -1810,8 +1992,13 @@ pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_fu
             }
             if out_d_opt is .Some(out_d) {
                 let d_abs: str = std.path.join(root_dir, d)
-                let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(d_abs)?) } catch {
-                    std.sys.IoError { .. } => .None
+                let entries_opt: Option<Vec<RawDirEntry>> = try { .Some(list_dir_raw(d_abs)?) } catch {
+                    std.sys.IoError { path, kind } => {
+                        if !is_skippable_dir_io_error(kind) && !(kind is std.sys.IoKind.Denied) {
+                            fail std.sys.IoError { path, kind }
+                        }
+                        .None
+                    }
                 }
                 if entries_opt is .Some(entries) {
                     let has_visible: bool = false
@@ -1829,13 +2016,15 @@ pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_fu
         }
     }
 
-    DiscoverResult { files, all_repo_files, empty_dirs, all_dirs }
+    let lossy_files: Vec<str> = merge_lossy_files(mut files, lossy_raw.view_of())
+    let _ = merge_lossy_files(mut all_repo_files, all_repo_lossy_raw.view_of())
+    DiscoverResult { files, lossy_files, all_repo_files, empty_dirs, all_dirs }
 }
 
 /// Filters explicit `--stdin` file paths against `.gitignore`, `.ignore`, `.repomixignore`,
 /// `.git/info/exclude`, default ignore patterns, custom `--ignore` patterns, and `output_rel`,
 /// matching Repomix's `searchFiles(..., explicitFiles)` behavior.
-pub fn filter_stdin_paths(root_dir: str, abs_paths: [str], opts: DiscoverOptions) -> Vec<str> needs { std.sys.Fs } fails { RxLimitError } {
+pub fn filter_stdin_paths(root_dir: str, abs_paths: [str], opts: DiscoverOptions) -> Vec<str> needs { std.sys.Fs, NativeAssets } fails { RxLimitError } {
     let ps: PreparedSearch = build_prepared_search(root_dir, opts, [], false, false) catch {
         std.sys.IoError { .. } => return []
         RxLimitError { msg } => fail RxLimitError { msg }
@@ -1872,7 +2061,7 @@ pub fn filter_stdin_paths(root_dir: str, abs_paths: [str], opts: DiscoverOptions
 }
 
 /// Stage-1 compatible convenience wrapper.
-pub fn discover_files(root_dir: str, output_rel: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+pub fn discover_files(root_dir: str, output_rel: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, NativeAssets } fails { std.sys.IoError, RxLimitError } {
     let opts: DiscoverOptions = DiscoverOptions {
         output_rel: output_rel.clone()
         use_gitignore: true

@@ -1,16 +1,16 @@
 # Install
 
-`bloodmix` currently targets **Linux x86_64** only. It has not been tested on macOS, ARM, or Windows.
+`bloodmix` is tested on **Linux x86_64** (Arch, Fedora, Debian 13, Ubuntu 24.04 and 26.04), **Linux ARM64** (Ubuntu 24.04), and **macOS 15 (Apple silicon)**. Windows and Intel Mac are untested.
 
 ## Requirements
 
 - **Blood `0.0.23`** (pinned version used for builds and tests)
-- **`clang` 19 or newer** (required because `c_src/bloodmix_native.c` uses C23 `#embed` to pack lookup tables into the binary)
+- **`clang` 19 or newer on Linux** (required because `c_src/bloodmix_native.c` uses C23 `#embed` to pack lookup tables into the binary), or **stock `clang` on macOS 15** (Apple Command Line Tools)
 - **`git`** (only needed at runtime if you use `--remote` or git diff/log sorting)
 
 ## 1. Install dependencies
 
-### Ubuntu 24.04
+### Ubuntu 24.04 (x86_64 and ARM64)
 
 Ubuntu 24.04 ships an older default `clang`, so install `clang-19` explicitly and point `BLOOD_CC` at it:
 
@@ -26,6 +26,14 @@ Arch Linux ships a recent `clang` (19+):
 
 ```bash
 sudo pacman -S --needed clang curl git
+```
+
+### macOS 15 (Apple silicon)
+
+Stock Apple `clang` from Xcode Command Line Tools supports `#embed` out of the box (no `BLOOD_CC` needed):
+
+```bash
+xcode-select --install
 ```
 
 Confirm your compiler version is 19 or newer:

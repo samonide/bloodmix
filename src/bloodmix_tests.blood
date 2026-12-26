@@ -49,7 +49,7 @@ test "git info exclude skips negated and converts bare names" {
 }
 
 test "discover_files respects .gitignore, .ignore, .repomixignore, and negation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-disc")?
         let root: str = tmp.path()
         let res: Option<()> = try {
@@ -874,7 +874,7 @@ test "qa6_qa8: remote rejects subpath traversal, symlink escape, git@ flag injec
 }
 
 test "qa9: --stdin rejects directory arguments and respects ignore files and default patterns" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NativeAssets } {
         let a1: [str; 2] = ["--stdin", "somedir"]
         assert match try resolve_cli_and_config(a1, ".") { .Ok(_) => false, .Err(_) => true }
         let a2: [str; 3] = ["--stdin", "a", "b"]
@@ -928,7 +928,7 @@ test "qa9: --stdin rejects directory arguments and respects ignore files and def
 }
 
 test "qa8: trailing-slash ignore patterns match Repomix/globby file-pruning rules" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-dir-pat")?
         let res: Option<()> = try {
             let root: str = tmp.path()
@@ -974,7 +974,7 @@ test "qa8: trailing-slash ignore patterns match Repomix/globby file-pruning rule
 }
 
 test "ignore backslash escapes match picomatch word-boundary semantics" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let opts: PicoOptions = PicoOptions.default_fg()
         assert !picomatch_compile("\\b/*", opts).is_match("b/b.min.js")?
         assert !picomatch_compile("\\b/*.js", opts).is_match("b/b.min.js")?
@@ -1186,7 +1186,7 @@ test "rx depth, ReDoS memoization, {0} group, and brace expansion limits" {
 }
 
 test "parallel and sequential discovery match on special dirs, symlinks, and random trees" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         // 1. Exact replay: d0..d3/s0..s2 + flow-typed/types.js + d0/flow-typed/types.js + d1/coverage/types.js
         let tmp1: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-par-replay")?
         let root1: str = tmp1.path()
@@ -1221,7 +1221,7 @@ test "parallel and sequential discovery match on special dirs, symlinks, and ran
             let seq1: DiscoverResult = discover_sequential_only(root1, opts_def, false)?
             let par1_opt: Option<DiscoverResult> = discover_parallel_forced(root1, opts_def)?
             assert par1_opt is .Some(_)
-            let par1: DiscoverResult = match par1_opt { .Some(v) => v, .None => DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+            let par1: DiscoverResult = match par1_opt { .Some(v) => v, .None => DiscoverResult { files: [], lossy_files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
             seq1.files.sort()
             par1.files.sort()
             assert seq1.files.len() == 15u64
@@ -1240,7 +1240,7 @@ test "parallel and sequential discovery match on special dirs, symlinks, and ran
             let seq_nd: DiscoverResult = discover_sequential_only(root1, opts_nodef, false)?
             let par_nd_opt: Option<DiscoverResult> = discover_parallel_forced(root1, opts_nodef)?
             assert par_nd_opt is .Some(_)
-            let par_nd: DiscoverResult = match par_nd_opt { .Some(v) => v, .None => DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+            let par_nd: DiscoverResult = match par_nd_opt { .Some(v) => v, .None => DiscoverResult { files: [], lossy_files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
             seq_nd.files.sort()
             par_nd.files.sort()
             assert seq_nd.files.len() == 17u64
@@ -1311,7 +1311,7 @@ test "parallel and sequential discovery match on special dirs, symlinks, and ran
                 let seq: DiscoverResult = discover_sequential_only(r, opts, false)?
                 let par_opt: Option<DiscoverResult> = discover_parallel_forced(r, opts)?
                 assert par_opt is .Some(_)
-                let par: DiscoverResult = match par_opt { .Some(v) => v, .None => DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+                let par: DiscoverResult = match par_opt { .Some(v) => v, .None => DiscoverResult { files: [], lossy_files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
                 seq.files.sort()
                 par.files.sort()
                 assert seq.files == par.files
@@ -1324,7 +1324,7 @@ test "parallel and sequential discovery match on special dirs, symlinks, and ran
 }
 
 test "rx limit errors propagate in sequential, parallel, and nested extglob matching" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-rx-limit")?
         let r: str = tmp.path()
         let setup: Option<()> = try {
@@ -1364,8 +1364,8 @@ test "rx limit errors propagate in sequential, parallel, and nested extglob matc
             }
             let hit_seq: bool = false
             let _ = discover_sequential_only(r, o260, false) catch {
-                RxLimitError { .. } => { hit_seq = true; DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
-                std.sys.IoError { .. } => { DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+                RxLimitError { .. } => { hit_seq = true; DiscoverResult { files: [], lossy_files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+                std.sys.IoError { .. } => { DiscoverResult { files: [], lossy_files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
             }
             assert hit_seq
 
@@ -1395,7 +1395,7 @@ test "rx limit errors propagate in sequential, parallel, and nested extglob matc
 }
 
 test "leading ./ in --ignore and --include matches Repomix" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-dot-slash")?
         let r: str = tmp.path()
         let setup: Option<()> = try {
@@ -1509,7 +1509,7 @@ test "leading ./ in --ignore and --include matches Repomix" {
 }
 
 test "include-empty-directories matches Repomix readdir non-dot check" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-empty-dir")?
         let r: str = tmp.path()
         let setup: Option<()> = try {
@@ -1543,7 +1543,7 @@ test "include-empty-directories matches Repomix readdir non-dot check" {
 }
 
 test "trailing-slash static file include filters against cand path with slash" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-tslash")?
         let r: str = tmp.path()
         let setup: Option<()> = try {
@@ -1591,7 +1591,7 @@ test "trailing-slash static file include filters against cand path with slash" {
 }
 
 test "root ./ static include patterns preserve leading ./ like Repomix" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-dot-root")?
         let r: str = tmp.path()
         let setup: Option<()> = try {
@@ -1666,7 +1666,7 @@ test "include_pattern_escapes_root rejects outside patterns and allows inside on
 }
 
 test "include-empty-directories excludes dynamic include base directory itself" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-empty-inc")?
         let r: str = tmp.path()
         let setup: Option<()> = try {
@@ -1718,4 +1718,90 @@ test "include-empty-directories excludes dynamic include base directory itself" 
         tmp.close()?
         assert setup is .Some(())
     }
+}
+
+test "invalid UTF-8 filename is discovered as lossy U+FFFD without colliding with real U+FFFD file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-badutf8")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            std.sys.write_text(std.path.join(r, "ok.txt"), "ok\n")?
+            // Build raw bytes "<r>/bad\xff.txt"
+            let raw_p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.len() + 16u64)
+            raw_p.push_str(r)
+            raw_p.push_str("/bad")
+            raw_p.push_byte(0xFFu8)
+            raw_p.push_str(".txt")
+            let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            data.push_str("raw\n")
+            let wrc: i32 = NativeAssets.write_file_safe(raw_p.view_of(), data.view_of())
+            if wrc == 0i32 {
+                // Linux/filesystems allowing non-UTF-8 names:
+                // 1) bad\xff.txt appears in files AND lossy_files as bad\uFFFD.txt
+                let opts: DiscoverOptions = DiscoverOptions {
+                    output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                    use_default_patterns: true, include_patterns: [], ignore_custom_patterns: [],
+                    include_empty_directories: false,
+                }
+                let res: DiscoverResult = discover_with_options(r, opts, false)?
+                res.files.sort()
+                assert res.files.len() == 2u64
+                assert res.files[0] == "bad\u{FFFD}.txt"
+                assert res.files[1] == "ok.txt"
+                assert res.lossy_files.len() == 1u64
+                assert res.lossy_files[0] == "bad\u{FFFD}.txt"
+
+                // 2) When a real UTF-8 bad\uFFFD.txt also exists, it stays non-lossy and deduplicated
+                std.sys.write_text(std.path.join(r, "bad\u{FFFD}.txt"), "real\n")?
+                let res2: DiscoverResult = discover_with_options(r, opts, false)?
+                res2.files.sort()
+                assert res2.files.len() == 2u64
+                assert res2.files[0] == "bad\u{FFFD}.txt"
+                assert res2.files[1] == "ok.txt"
+                assert res2.lossy_files.len() == 0u64
+            }
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}
+
+test "list_dir_raw grows buffer to list 5000 long filenames without truncation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeAssets } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-bigdir")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            for i in 0u64..5000u64 {
+                let name: str = "long_filename_padding_0123456789_abcdefghij_${i}.txt"
+                std.sys.write_text(std.path.join(r, name), "x")?
+            }
+            let opts: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: [], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let res: DiscoverResult = discover_with_options(r, opts, false)?
+            assert res.files.len() == 5000u64
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}
+
+test "is_skippable_dir_io_error skips ENOENT/ENOTDIR/ELOOP/ENAMETOOLONG and propagates EIO/ENOMEM/Denied" {
+    assert is_skippable_dir_io_error(std.sys.IoKind.NotFound)
+    assert is_skippable_dir_io_error(std.sys.IoKind.Other { code: 2i32 })   // ENOENT
+    assert is_skippable_dir_io_error(std.sys.IoKind.Other { code: 20i32 })  // ENOTDIR
+    assert is_skippable_dir_io_error(std.sys.IoKind.Other { code: 36i32 })  // ENAMETOOLONG (Linux)
+    assert is_skippable_dir_io_error(std.sys.IoKind.Other { code: 40i32 })  // ELOOP (Linux)
+    assert is_skippable_dir_io_error(std.sys.IoKind.Other { code: 62i32 })  // ELOOP (macOS)
+    assert is_skippable_dir_io_error(std.sys.IoKind.Other { code: 63i32 })  // ENAMETOOLONG (macOS)
+    assert !is_skippable_dir_io_error(std.sys.IoKind.Denied)
+    assert !is_skippable_dir_io_error(std.sys.IoKind.Other { code: 1i32 })  // EPERM
+    assert !is_skippable_dir_io_error(std.sys.IoKind.Other { code: 5i32 })  // EIO
+    assert !is_skippable_dir_io_error(std.sys.IoKind.Other { code: 12i32 }) // ENOMEM
+    assert !is_skippable_dir_io_error(std.sys.IoKind.Other { code: 13i32 }) // EACCES
+    assert !is_skippable_dir_io_error(std.sys.IoKind.Other { code: 24i32 }) // EMFILE
 }

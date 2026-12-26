@@ -7,6 +7,7 @@ priv struct DiscoveredItem {
     pub full_path: str
     pub display_path: str
     pub git_rel_path: str
+    pub unreadable_lossy: bool
 }
 
 priv fn ms_str(ns: u64) -> str {
@@ -466,7 +467,7 @@ priv fn run_pack(
                 .CwdRelative => rel_path_posix(cwd, abs_p)
                 .TargetRelative => rel_path_posix(abs_root, abs_p)
             }
-            items.push(DiscoveredItem { full_path: abs_p.clone(), display_path: disp.clone(), git_rel_path: disp.clone() })
+            items.push(DiscoveredItem { full_path: abs_p.clone(), display_path: disp.clone(), git_rel_path: disp.clone(), unreadable_lossy: false })
             tree_file_paths.push(disp)
         }
     } else {
@@ -530,8 +531,10 @@ priv fn run_pack(
                 std.sys.IoError { path, kind } => {
                     if kind is std.sys.IoKind.Denied {
                         std.sys.Stdio.eprintln("bloodmix: Permission denied while scanning directory. Please check folder access permissions for your terminal app. path: $path")
+                    } else if kind is std.sys.IoKind.Other { code } {
+                        std.sys.Stdio.eprintln("bloodmix: failed to read directory '$path' (errno $code)")
                     } else {
-                        std.sys.Stdio.eprintln("bloodmix: failed to scan directory: $rd")
+                        std.sys.Stdio.eprintln("bloodmix: failed to read directory '$path'")
                     }
                     return 1u8
                 }
@@ -541,10 +544,16 @@ priv fn run_pack(
                 }
             }
             sort_repomix_paths(mut dres.files)
+            let has_lossy: bool = dres.lossy_files.len() > 0u64
+            let lossy_set: Set<str> = Set.new()
+            if has_lossy {
+                for lf in dres.lossy_files { lossy_set.insert(lf.clone()) }
+            }
             let use_label: bool = multi_root && (cfg.file_path_style is .TargetRelative)
             let lbl: str = if use_label { root_labels[r_idx].clone() } else { "" }
 
             for rel in dres.files {
+                let is_lossy: bool = has_lossy && lossy_set.contains(rel)
                 let fs_rel: str = if rel.ends_with("/") && rel.len() > 1u64 {
                     rel[0..(rel.len() - 1u64)].clone()
                 } else {
@@ -555,7 +564,7 @@ priv fn run_pack(
                     .CwdRelative => rel_path_posix(cwd, std.path.join(abs_rd, fs_rel))
                     .TargetRelative => if use_label { join_display_label(lbl, rel) } else { rel.clone() }
                 }
-                items.push(DiscoveredItem { full_path: full_p, display_path: disp.clone(), git_rel_path: rel.clone() })
+                items.push(DiscoveredItem { full_path: full_p, display_path: disp.clone(), git_rel_path: rel.clone(), unreadable_lossy: is_lossy })
                 tree_file_paths.push(disp)
                 if use_multi_root_tree {
                     multi_root_files[r_idx].push(rel.clone())
@@ -705,7 +714,11 @@ priv fn run_pack(
         for j in 0u64..chunk.len {
             let orig: u64 = perm_v[base + j]
             let it: view DiscoveredItem = items_v[orig]
-            process_one_file(it.full_path, it.display_path, exts, cfg, tok, mut scratch, mut tok_buf, mut chunk[j])
+            if it.unreadable_lossy {
+                chunk[j].skipped = true
+            } else {
+                process_one_file(it.full_path, it.display_path, exts, cfg, tok, mut scratch, mut tok_buf, mut chunk[j])
+            }
         }
     }
     // Lazy fallback pass for non-UTF-8 text files (zero cost when all files are valid UTF-8)
@@ -807,15 +820,11 @@ priv fn run_pack(
                 return 1u8
             }
         }
-        // Compute exact token/char totals across split parts before writing (so --token-budget guards writes)
+        // Compute exact token/char totals across split parts
         for p in parts {
             let pv: [u8] = p.content.view_of()
             total_tokens += tok.count_ordinary(pv)
             total_chars += utf16_len(pv)
-        }
-        if cfg.token_budget > 0u64 && total_tokens > cfg.token_budget {
-            std.sys.Stdio.eprintln("bloodmix: Packed output exceeds the token budget: ${fmt_commas_u64(total_tokens)} > ${fmt_commas_u64(cfg.token_budget)} tokens.")
-            return 1u8
         }
         t_ren1 = std.perf.now_ns()
         for p in parts {
@@ -827,6 +836,10 @@ priv fn run_pack(
             split_written_paths.push(p.file_path.clone())
         }
         t_end = std.perf.now_ns()
+        if cfg.token_budget > 0u64 && total_tokens > cfg.token_budget {
+            std.sys.Stdio.eprintln("bloodmix: Packed output exceeds the token budget: ${fmt_commas_u64(total_tokens)} > ${fmt_commas_u64(cfg.token_budget)} tokens.")
+            return 1u8
+        }
     } else {
         doc_out = render_output_document(cfg, tree_v, rec_v, git_diffs, git_logs, instruction_text)
         let doc_v: [u8] = doc_out.view_of()
@@ -839,11 +852,6 @@ priv fn run_pack(
         } else {
             total_tokens = tok.count_ordinary(doc_v)
             total_chars = utf16_len(doc_v)
-        }
-        // Token budget check BEFORE writing output file
-        if cfg.token_budget > 0u64 && total_tokens > cfg.token_budget {
-            std.sys.Stdio.eprintln("bloodmix: Packed output exceeds the token budget: ${fmt_commas_u64(total_tokens)} > ${fmt_commas_u64(cfg.token_budget)} tokens.")
-            return 1u8
         }
         t_ren1 = std.perf.now_ns()
         if cfg.stdout_mode {
@@ -866,6 +874,10 @@ priv fn run_pack(
             }
         }
         t_end = std.perf.now_ns()
+        if cfg.token_budget > 0u64 && total_tokens > cfg.token_budget {
+            std.sys.Stdio.eprintln("bloodmix: Packed output exceeds the token budget: ${fmt_commas_u64(total_tokens)} > ${fmt_commas_u64(cfg.token_budget)} tokens.")
+            return 1u8
+        }
     }
 
     if profile && !cfg.stdout_mode {

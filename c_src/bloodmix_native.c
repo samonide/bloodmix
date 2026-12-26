@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -197,7 +198,7 @@ static int32_t bm_swap_existing(const char *tmp_path, const char *target) {
     }
 #endif
 #elif defined(__APPLE__) && defined(RENAME_SWAP)
-    /* macOS atomic swap (untested on Darwin): swap tmp and target, then remove old file at tmp_path. */
+    /* macOS atomic swap: swap tmp and target, then remove old file at tmp_path. */
     if (renamex_np(tmp_path, target, RENAME_SWAP) == 0) {
         (void)unlink(tmp_path);
         return 0;
@@ -347,4 +348,230 @@ int32_t bm_write_file_safe(
 
     if (sig_saved) sigaction(SIGXFSZ, &old_act, NULL);
     return swap_err;
+}
+
+/* WHATWG/V8-compatible lossy UTF-8 encoder: valid UTF-8 passes through unchanged;
+ * each maximal ill-formed subpart becomes U+FFFD (0xEF 0xBF 0xBD) and sets *is_lossy = 1. */
+static size_t bm_utf8_lossy_encode(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dst,
+    size_t dst_cap,
+    int *is_lossy
+) {
+    *is_lossy = 0;
+    size_t i = 0;
+    while (i < src_len && src[i] < 0x80) {
+        i++;
+    }
+    if (i == src_len) {
+        if (src_len <= dst_cap) {
+            memcpy(dst, src, src_len);
+        }
+        return src_len;
+    }
+
+    size_t out = 0;
+    if (i > 0) {
+        if (i <= dst_cap) {
+            memcpy(dst, src, i);
+        }
+        out = i;
+    }
+
+    while (i < src_len) {
+        uint8_t b = src[i];
+        if (b < 0x80) {
+            if (out < dst_cap) dst[out] = b;
+            out++;
+            i++;
+        } else if (b >= 0xC2 && b <= 0xDF) {
+            if (i + 1 < src_len && (src[i + 1] & 0xC0) == 0x80) {
+                if (out + 2 <= dst_cap) {
+                    dst[out] = b;
+                    dst[out + 1] = src[i + 1];
+                }
+                out += 2;
+                i += 2;
+            } else {
+                *is_lossy = 1;
+                if (out + 3 <= dst_cap) {
+                    dst[out] = 0xEF; dst[out + 1] = 0xBF; dst[out + 2] = 0xBD;
+                }
+                out += 3;
+                i += 1;
+            }
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            uint8_t lo = (b == 0xE0) ? 0xA0 : 0x80;
+            uint8_t hi = (b == 0xED) ? 0x9F : 0xBF;
+            if (i + 1 < src_len && src[i + 1] >= lo && src[i + 1] <= hi) {
+                if (i + 2 < src_len && (src[i + 2] & 0xC0) == 0x80) {
+                    if (out + 3 <= dst_cap) {
+                        dst[out] = b;
+                        dst[out + 1] = src[i + 1];
+                        dst[out + 2] = src[i + 2];
+                    }
+                    out += 3;
+                    i += 3;
+                } else {
+                    *is_lossy = 1;
+                    if (out + 3 <= dst_cap) {
+                        dst[out] = 0xEF; dst[out + 1] = 0xBF; dst[out + 2] = 0xBD;
+                    }
+                    out += 3;
+                    i += 2;
+                }
+            } else {
+                *is_lossy = 1;
+                if (out + 3 <= dst_cap) {
+                    dst[out] = 0xEF; dst[out + 1] = 0xBF; dst[out + 2] = 0xBD;
+                }
+                out += 3;
+                i += 1;
+            }
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            uint8_t lo = (b == 0xF0) ? 0x90 : 0x80;
+            uint8_t hi = (b == 0xF4) ? 0x8F : 0xBF;
+            if (i + 1 < src_len && src[i + 1] >= lo && src[i + 1] <= hi) {
+                if (i + 2 < src_len && (src[i + 2] & 0xC0) == 0x80) {
+                    if (i + 3 < src_len && (src[i + 3] & 0xC0) == 0x80) {
+                        if (out + 4 <= dst_cap) {
+                            dst[out] = b;
+                            dst[out + 1] = src[i + 1];
+                            dst[out + 2] = src[i + 2];
+                            dst[out + 3] = src[i + 3];
+                        }
+                        out += 4;
+                        i += 4;
+                    } else {
+                        *is_lossy = 1;
+                        if (out + 3 <= dst_cap) {
+                            dst[out] = 0xEF; dst[out + 1] = 0xBF; dst[out + 2] = 0xBD;
+                        }
+                        out += 3;
+                        i += 3;
+                    }
+                } else {
+                    *is_lossy = 1;
+                    if (out + 3 <= dst_cap) {
+                        dst[out] = 0xEF; dst[out + 1] = 0xBF; dst[out + 2] = 0xBD;
+                    }
+                    out += 3;
+                    i += 2;
+                }
+            } else {
+                *is_lossy = 1;
+                if (out + 3 <= dst_cap) {
+                    dst[out] = 0xEF; dst[out + 1] = 0xBF; dst[out + 2] = 0xBD;
+                }
+                out += 3;
+                i += 1;
+            }
+        } else {
+            *is_lossy = 1;
+            if (out + 3 <= dst_cap) {
+                dst[out] = 0xEF; dst[out + 1] = 0xBF; dst[out + 2] = 0xBD;
+            }
+            out += 3;
+            i += 1;
+        }
+    }
+    return out;
+}
+
+/*
+ * Lists a directory in one pass, encoding any invalid UTF-8 entry names lossily
+ * (with U+FFFD) and marking them with lossy=1 so callers never open a mismatched path.
+ * Record format in out_buf: [kind: u8, lossy: u8, len_lo: u8, len_hi: u8, utf8_bytes...].
+ * kind: 1=File, 2=Dir, 3=Symlink, 4=Other.
+ * Returns total bytes needed (>= 0) on success, or -errno (< 0) on opendir failure.
+ */
+int64_t bm_list_dir(
+    const uint8_t *dir_bytes,
+    size_t dir_len,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (!dir_bytes || dir_len == 0) {
+        return -(int64_t)EINVAL;
+    }
+    if (dir_len >= 4096) {
+        return -(int64_t)ENAMETOOLONG;
+    }
+    if (memchr(dir_bytes, '\0', dir_len) != NULL) {
+        return -(int64_t)EINVAL;
+    }
+    char dir_path[4096];
+    memcpy(dir_path, dir_bytes, dir_len);
+    dir_path[dir_len] = '\0';
+
+    DIR *dp = opendir(dir_path);
+    if (!dp) {
+        return -(int64_t)(errno ? errno : EIO);
+    }
+
+    int dfd = dirfd(dp);
+    size_t total = 0;
+    struct dirent *ent;
+    uint8_t enc[4096];
+
+    for (;;) {
+        errno = 0;
+        ent = readdir(dp);
+        if (ent == NULL) {
+            if (errno != 0) {
+                int err = errno;
+                closedir(dp);
+                return -(int64_t)err;
+            }
+            break;
+        }
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
+            continue;
+        }
+        uint8_t kind = 4;
+#ifdef DT_REG
+        switch (ent->d_type) {
+            case DT_REG: kind = 1; break;
+            case DT_DIR: kind = 2; break;
+            case DT_LNK: kind = 3; break;
+            case DT_UNKNOWN: {
+                struct stat st;
+                if (dfd >= 0 && fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    if (S_ISREG(st.st_mode)) kind = 1;
+                    else if (S_ISDIR(st.st_mode)) kind = 2;
+                    else if (S_ISLNK(st.st_mode)) kind = 3;
+                }
+                break;
+            }
+            default: kind = 4; break;
+        }
+#else
+        struct stat st;
+        if (dfd >= 0 && fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISREG(st.st_mode)) kind = 1;
+            else if (S_ISDIR(st.st_mode)) kind = 2;
+            else if (S_ISLNK(st.st_mode)) kind = 3;
+        }
+#endif
+        size_t nm_len = strlen(nm);
+        int is_lossy = 0;
+        size_t enc_len = bm_utf8_lossy_encode((const uint8_t *)nm, nm_len, enc, sizeof(enc), &is_lossy);
+        if (enc_len > 65535 || enc_len > sizeof(enc)) {
+            continue;
+        }
+        size_t rec_len = 4 + enc_len;
+        if (out_buf && total + rec_len <= out_cap) {
+            out_buf[total] = kind;
+            out_buf[total + 1] = (uint8_t)(is_lossy ? 1 : 0);
+            out_buf[total + 2] = (uint8_t)(enc_len & 0xFF);
+            out_buf[total + 3] = (uint8_t)((enc_len >> 8) & 0xFF);
+            memcpy(out_buf + total + 4, enc, enc_len);
+        }
+        total += rec_len;
+    }
+
+    closedir(dp);
+    return (int64_t)total;
 }

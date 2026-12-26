@@ -1,11 +1,12 @@
 /// Embedded BPE vocabularies, legacy encoding tables, and stall-free safe output writing.
 namespace bloodmix
 
-extern service NativeAssets {
+shareable extern service NativeAssets {
     fn asset_len(id: u32) -> u64 = "bm_asset_len"
     fn asset_copy(id: u32, mut dst: [u8]) -> u64 = "bm_asset_copy"
     fn write_file_safe(path: [u8], data: [u8]) -> i32 = "bm_write_file_safe"
     fn is_executable_file(path: [u8]) -> i32 = "bm_is_executable_file"
+    fn list_dir(path: [u8], mut dst: [u8]) -> i64 = "bm_list_dir"
 }
 
 pub const ASSET_O200K: u32 = 0u32
