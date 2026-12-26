@@ -1,0 +1,1751 @@
+/// Exact port of `ignore` 7.0.18 (MIT License) for `.gitignore`, `.ignore`, and
+/// `.repomixignore` pattern matching, matching git's wildmatch semantics.
+namespace bloodmix
+
+@derive(Copy)
+pub struct GitIgnoreTestResult {
+    pub ignored: bool
+    pub unignored: bool
+}
+
+priv struct GitIgnoreRule {
+    pub pattern: str
+    pub body: str
+    pub ignore_case: bool
+    pub negative: bool
+    pub regex_prefix: str
+    pub basename_only: bool
+    /// Provably-identical zero-alloc fast path kind:
+    /// 0 = regex, 1 = basename exact, 2 = basename dir exact,
+    /// 3 = basename suffix (`*.suf`), 4 = basename dir suffix (`*.suf/`),
+    /// 5 = basename prefix (`pfx*`), 6 = anchored exact, 7 = anchored dir exact
+    /// 8..12 = scoped `base/**/leaf` equivalents (matching `globby` rebased rules)
+    pub fp_kind: u8
+    pub fp_lit: str
+    pub fp_scope: str
+    pub is_dir_only: bool
+    /// Provably-mandatory ASCII literal substring (soundly handles `\x` and `[Xx]` when icase).
+    /// Used to reject non-matching paths in ~3ns before invoking `rx_test`.
+    pub must_contain: str
+    pub has_regex: bool
+    pub regex: Rx
+    pub has_check_regex: bool
+    pub check_regex: Rx
+}
+
+pub struct GitIgnore {
+    rules: Vec<GitIgnoreRule>
+    ignore_case: bool
+    strict_path_check: bool
+    basename_count: u64
+    ignore_cache: Map<str, bool>
+    test_cache: Map<str, u8>
+    /// Buckets rule indices by exact lowercase ASCII directory prefix (`""` for unscoped/root)
+    /// so nested `.gitignore` rules in `examples/a/` never run against `examples/b/`.
+    scope_bucket_ids: Map<str, u64>
+    scope_buckets: Vec<Vec<u64>>
+    exact_bn_map: Map<str, u64>
+    exact_bn_dir_map: Map<str, u64>
+    ext_map: Map<str, u64>
+    ext_dir_map: Map<str, u64>
+    unscoped_slow_rules: Vec<u64>
+    buckets_ready: bool
+}
+
+priv const GI_PLACEHOLDER: u32 = 0u32
+priv const GI_TRAILING_WILDCARD: u32 = 0xe000u32
+priv const GI_TRAILING_DOUBLESTAR: u32 = 0xe001u32
+priv const GI_BOM: u32 = 0xfeffu32
+priv const GI_NEVER_MATCH: str = "[]"
+
+priv fn gi_is_reserved(cp: u32) -> bool {
+    cp == GI_PLACEHOLDER || cp == GI_TRAILING_WILDCARD || cp == GI_TRAILING_DOUBLESTAR
+}
+
+priv fn gi_is_regex_literal_special(cp: u32) -> bool {
+    cp == '.' || cp == '*' || cp == '+' || cp == '?' || cp == '(' || cp == ')'
+        || cp == '[' || cp == ']' || cp == '{' || cp == '}' || cp == '^'
+        || cp == '$' || cp == '|' || cp == '\\' || cp == '/'
+}
+
+priv fn gi_is_step3_meta(cp: u32) -> bool {
+    cp == '\\' || cp == '$' || cp == '.' || cp == '|' || cp == '*'
+        || cp == '+' || cp == '(' || cp == ')' || cp == '{' || cp == '^'
+}
+
+priv fn gi_is_class_escape(cp: u32) -> bool {
+    cp == '\\' || cp == ']' || cp == '^' || cp == '-' || cp == '['
+}
+
+priv fn gi_to_cps(s: str) -> Vec<u32> {
+    let b: [u8] = s
+    let out: Vec<u32> = Vec.with_capacity<u32>(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let (cp, step) = rx_decode_utf8_at(b, i)
+        out.push(cp)
+        i += step
+    }
+    move out
+}
+
+priv fn gi_push_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn gi_cps_to_str(cps: [u32]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cps.len)
+    for cp in cps {
+        gi_push_cp(mut out, cp)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn gi_posix_class(name: str) -> str {
+    if name == "alnum" { "0-9A-Za-z" }
+    else if name == "alpha" { "A-Za-z" }
+    else if name == "blank" { " \\t" }
+    else if name == "cntrl" { "\\x00-\\x1f\\x7f" }
+    else if name == "digit" { "0-9" }
+    else if name == "graph" { "!-.0-~" }
+    else if name == "lower" { "a-z" }
+    else if name == "print" { " -.0-~" }
+    else if name == "punct" { "!-.:-@\\[-`{-~" }
+    else if name == "space" { " \\t\\n\\r" }
+    else if name == "upper" { "A-Z" }
+    else if name == "xdigit" { "0-9A-Fa-f" }
+    else { "" }
+}
+
+priv fn gi_escape_member(mut out: std.bytes.Bytes, cp: u32) {
+    if gi_is_class_escape(cp) {
+        out.push_byte('\\')
+    }
+    gi_push_cp(mut out, cp)
+}
+
+priv fn gi_class_source(negated: bool, body: str) -> str {
+    if negated {
+        return "[^\\/${body}]"
+    }
+    let src: str = "[${body}]"
+    let test_rx: Rx = rx_compile(src, false)
+    if rx_test_checked(test_rx, "/") == 1u8 {
+        return "(?!\\/)${src}"
+    }
+    src
+}
+
+priv fn gi_scan_bracket(cps: [u32], start: u64) -> Option<(u64, str)> {
+    let length: u64 = cps.len
+    let idx: u64 = start + 1u64
+    let negated: bool = false
+    if idx < length && (cps[idx] == '!' || cps[idx] == '^') {
+        negated = true
+        idx += 1u64
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let has_prev: bool = false
+    let prev: u32 = 0u32
+    loop {
+        if idx >= length {
+            return .None
+        }
+        let ch: u32 = cps[idx]
+        if ch == '\\' {
+            idx += 1u64
+            if idx >= length { return .None }
+            let esc: u32 = cps[idx]
+            gi_escape_member(mut body, esc)
+            prev = esc
+            has_prev = true
+        } else if ch == '-' && has_prev && idx + 1u64 < length && cps[idx + 1u64] != ']' {
+            idx += 1u64
+            let to_cp: u32 = cps[idx]
+            if to_cp == '\\' {
+                idx += 1u64
+                if idx >= length { return .None }
+                to_cp = cps[idx]
+            }
+            if prev <= to_cp {
+                body.push_byte('-')
+                gi_escape_member(mut body, to_cp)
+            }
+            has_prev = false
+        } else if ch == '[' && idx + 1u64 < length && cps[idx + 1u64] == ':' {
+            let name_start: u64 = idx + 2u64
+            let end: u64 = name_start
+            while end < length && cps[end] != ']' {
+                end += 1u64
+            }
+            if end == length {
+                return .None
+            }
+            if end > name_start && cps[end - 1u64] == ':' {
+                let name: str = gi_cps_to_str(cps[name_start..(end - 1u64)])
+                let psrc: str = gi_posix_class(name)
+                if psrc.is_empty() {
+                    return .None
+                }
+                body.push_str(psrc)
+                has_prev = false
+                idx = end
+            } else {
+                gi_escape_member(mut body, '[')
+                prev = '['
+                has_prev = true
+                idx = name_start - 2u64
+            }
+        } else {
+            gi_escape_member(mut body, ch)
+            prev = ch
+            has_prev = true
+        }
+        idx += 1u64
+        if idx < length && cps[idx] == ']' {
+            let body_s: str = body.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some((idx, gi_class_source(negated, body_s)))
+        }
+    }
+}
+
+priv fn gi_hold(mut sources: Vec<str>, mut out: Vec<u32>, src: str) {
+    let id: u64 = sources.len()
+    sources.push(src.clone())
+    out.push(GI_PLACEHOLDER)
+    let id_s: str = "$id"
+    let ib: [u8] = id_s
+    for k in 0u64..ib.len {
+        out.push(ib[k].to_u32())
+    }
+    out.push(GI_PLACEHOLDER)
+}
+
+priv fn gi_extract_brackets(pattern: str) -> (Vec<u32>, Vec<str>) {
+    let cps: Vec<u32> = gi_to_cps(pattern)
+    let cps_v: [u32] = cps.view_of()
+    let length: u64 = cps_v.len
+    let sources: Vec<str> = []
+    let out: Vec<u32> = Vec.with_capacity<u32>(length)
+    let idx: u64 = 0u64
+    while idx < length {
+        let ch: u32 = cps_v[idx]
+        if ch == '\\' {
+            if idx + 1u64 >= length {
+                idx += 1u64
+                continue
+            }
+            let esc: u32 = cps_v[idx + 1u64]
+            if esc == '/' && idx + 2u64 == length {
+                gi_hold(mut sources, mut out, GI_NEVER_MATCH)
+            } else if esc == '*' || esc == '[' || esc == ' ' {
+                out.push('\\')
+                out.push(esc)
+            } else {
+                let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+                if gi_is_regex_literal_special(esc) {
+                    h.push_byte('\\')
+                    gi_push_cp(mut h, esc)
+                } else if gi_is_reserved(esc) {
+                    h.push_byte('[')
+                    gi_push_cp(mut h, esc)
+                    h.push_byte(']')
+                } else {
+                    gi_push_cp(mut h, esc)
+                }
+                let hs: str = h.to_str() catch { std.Malformed { .. } => "" }
+                gi_hold(mut sources, mut out, hs)
+            }
+            idx += 2u64
+        } else if gi_is_reserved(ch) {
+            let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+            h.push_byte('[')
+            gi_push_cp(mut h, ch)
+            h.push_byte(']')
+            let hs: str = h.to_str() catch { std.Malformed { .. } => "" }
+            gi_hold(mut sources, mut out, hs)
+            idx += 1u64
+        } else if ch == '[' {
+            match gi_scan_bracket(cps_v, idx) {
+                .None => {
+                    gi_hold(mut sources, mut out, GI_NEVER_MATCH)
+                    idx = length
+                }
+                .Some((end_idx, bsrc)) => {
+                    gi_hold(mut sources, mut out, bsrc)
+                    idx = end_idx + 1u64
+                }
+            }
+        } else {
+            out.push(ch)
+            idx += 1u64
+        }
+    }
+    (out, sources)
+}
+
+priv fn gi_is_anchored_globstar(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 3u64 || b[0] != '/' { return false }
+    for i in 1u64..b.len {
+        if b[i] != '*' { return false }
+    }
+    true
+}
+
+priv fn gi_has_inner_slash(pattern: str) -> bool {
+    let b: [u8] = pattern
+    if b.len == 0u64 { return false }
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == '/' { return true }
+    }
+    false
+}
+
+/// Exact port of `ignore` 7.0.18 `makeRegexPrefix`.
+priv fn gi_make_regex_prefix(raw_pattern: str) -> str {
+    let pattern: str = if gi_is_anchored_globstar(raw_pattern) { "**" } else { raw_pattern }
+    let (s0, sources) = gi_extract_brackets(pattern)
+
+    // Step 1: Replace (\ ) with ' ' (preserving even runs of backslashes)
+    let s1: Vec<u32> = Vec.with_capacity<u32>(s0.len())
+    let i: u64 = 0u64
+    let n0: u64 = s0.len()
+    while i < n0 {
+        if s0[i] == '\\' {
+            let run_start: u64 = i
+            while i < n0 && s0[i] == '\\' { i += 1u64 }
+            let run_len: u64 = i - run_start
+            if i < n0 && s0[i] == ' ' {
+                let keep: u64 = run_len - (run_len % 2u64)
+                for _ in 0u64..keep { s1.push('\\') }
+                s1.push(' ')
+                i += 1u64
+            } else {
+                for _ in 0u64..run_len { s1.push('\\') }
+            }
+        } else {
+            s1.push(s0[i])
+            i += 1u64
+        }
+    }
+
+    // Step 2: (^|\/)\*{3,}(?=\/|$) -> $1**
+    let s2: Vec<u32> = Vec.with_capacity<u32>(s1.len())
+    i = 0u64
+    let n1: u64 = s1.len()
+    while i < n1 {
+        let at_seg_start: bool = (i == 0u64) || (s1[i - 1u64] == '/')
+        if at_seg_start && s1[i] == '*' {
+            let j: u64 = i
+            while j < n1 && s1[j] == '*' { j += 1u64 }
+            let at_seg_end: bool = (j == n1) || (s1[j] == '/')
+            if (j - i) >= 3u64 && at_seg_end {
+                s2.push('*')
+                s2.push('*')
+                i = j
+                continue
+            }
+        }
+        s2.push(s1[i])
+        i += 1u64
+    }
+
+    // Step 3: Escape [\\$.|*+(){^]
+    let s3: Vec<u32> = Vec.with_capacity<u32>(s2.len() + 8u64)
+    for k in 0u64..s2.len() {
+        let c: u32 = s2[k]
+        if gi_is_step3_meta(c) {
+            s3.push('\\')
+        }
+        s3.push(c)
+    }
+
+    // Step 4: Replace '?' with '[^/]'
+    let s4: Vec<u32> = Vec.with_capacity<u32>(s3.len() + 8u64)
+    for k in 0u64..s3.len() {
+        let c: u32 = s3[k]
+        if c == '?' {
+            s4.push('['); s4.push('^'); s4.push('/'); s4.push(']')
+        } else {
+            s4.push(c)
+        }
+    }
+
+    // Step 5: Leading '/' -> '^'
+    // Step 6: Other '/' -> '\/'
+    let s6: Vec<u32> = Vec.with_capacity<u32>(s4.len() + 8u64)
+    let n4: u64 = s4.len()
+    for k in 0u64..n4 {
+        let c: u32 = s4[k]
+        if c == '/' {
+            if k == 0u64 {
+                s6.push('^')
+            } else {
+                s6.push('\\')
+                s6.push('/')
+            }
+        } else {
+            s6.push(c)
+        }
+    }
+
+    // Step 7: /^\^*(?:\\\*\\\*\\\/)+/ -> (?:^|\/)
+    let s7: Vec<u32> = Vec.with_capacity<u32>(s6.len() + 8u64)
+    let n6: u64 = s6.len()
+    let p7: u64 = 0u64
+    while p7 < n6 && s6[p7] == '^' { p7 += 1u64 }
+    let matched_lead_gs: bool = false
+    while p7 + 6u64 <= n6
+        && s6[p7] == '\\' && s6[p7 + 1u64] == '*'
+        && s6[p7 + 2u64] == '\\' && s6[p7 + 3u64] == '*'
+        && s6[p7 + 4u64] == '\\' && s6[p7 + 5u64] == '/'
+    {
+        matched_lead_gs = true
+        p7 += 6u64
+    }
+    if matched_lead_gs {
+        s7.push('('); s7.push('?'); s7.push(':'); s7.push('^'); s7.push('|'); s7.push('\\'); s7.push('/'); s7.push(')')
+        for k in p7..n6 { s7.push(s6[k]) }
+    } else {
+        for k in 0u64..n6 { s7.push(s6[k]) }
+    }
+
+    // Step 8: DIRECT starting anchor
+    let s8: Vec<u32> = Vec.with_capacity<u32>(s7.len() + 10u64)
+    if s7.len() > 0u64 && s7[0] != '^' && s7[0] != '(' {
+        if !gi_has_inner_slash(pattern) {
+            s8.push('('); s8.push('?'); s8.push(':'); s8.push('^'); s8.push('|'); s8.push('\\'); s8.push('/'); s8.push(')')
+        } else {
+            s8.push('^')
+        }
+    }
+    for k in 0u64..s7.len() { s8.push(s7[k]) }
+
+    // Step 9: \\\/\\\*\\\*(?=\\\/|$)
+    let s9: Vec<u32> = Vec.with_capacity<u32>(s8.len() + 16u64)
+    let n8: u64 = s8.len()
+    i = 0u64
+    while i < n8 {
+        if i + 6u64 <= n8
+            && s8[i] == '\\' && s8[i + 1u64] == '/'
+            && s8[i + 2u64] == '\\' && s8[i + 3u64] == '*'
+            && s8[i + 4u64] == '\\' && s8[i + 5u64] == '*'
+            && (i + 6u64 == n8 || (i + 8u64 <= n8 && s8[i + 6u64] == '\\' && s8[i + 7u64] == '/'))
+        {
+            if i + 6u64 < n8 {
+                if i + 8u64 == n8 && s8[i + 6u64] == '\\' && s8[i + 7u64] == '/' {
+                    // (?:\/[^\/]+)+
+                    let rep: [u8] = "(?:\\/[^\\/]+)+"
+                    for r in 0u64..rep.len { s9.push(rep[r].to_u32()) }
+                } else {
+                    // (?:\/[^\/]+)*
+                    let rep: [u8] = "(?:\\/[^\\/]+)*"
+                    for r in 0u64..rep.len { s9.push(rep[r].to_u32()) }
+                }
+            } else {
+                s9.push('\\')
+                s9.push('/')
+                s9.push(GI_TRAILING_DOUBLESTAR)
+            }
+            i += 6u64
+            continue
+        }
+        s9.push(s8[i])
+        i += 1u64
+    }
+
+    // Step 10: /(^|[^\\])(?:\\\*)+(?!$)/g -> $1[^\/]*
+    let s10: Vec<u32> = Vec.with_capacity<u32>(s9.len() + 16u64)
+    let n9: u64 = s9.len()
+    i = 0u64
+    while i < n9 {
+        let can_match_p1: bool = false
+        let p1_len: u64 = 0u64
+        let star_start: u64 = i
+        if i == 0u64 && i + 2u64 <= n9 && s9[0] == '\\' && s9[1] == '*' {
+            can_match_p1 = true
+            p1_len = 0u64
+            star_start = 0u64
+        } else if s9[i] != '\\' {
+            can_match_p1 = true
+            p1_len = 1u64
+            star_start = i + 1u64
+        }
+        if can_match_p1 && star_start + 2u64 <= n9 && s9[star_start] == '\\' && s9[star_start + 1u64] == '*' {
+            let j: u64 = star_start
+            while j + 2u64 <= n9 && s9[j] == '\\' && s9[j + 1u64] == '*' {
+                j += 2u64
+            }
+            if j == n9 && (j - star_start) >= 4u64 {
+                // Backtrack one '\*' so lookahead (?!$) succeeds
+                j -= 2u64
+            }
+            if j < n9 {
+                if p1_len == 1u64 { s10.push(s9[i]) }
+                let rep: [u8] = "[^\\/]*"
+                for r in 0u64..rep.len { s10.push(rep[r].to_u32()) }
+                i = j
+                continue
+            }
+        }
+        s10.push(s9[i])
+        i += 1u64
+    }
+
+    // Step 11: /(^|[^\\])((?:\\\\)*)\\\*$/ -> if p2 empty, $1 + TRAILING_WILDCARD
+    let n10: u64 = s10.len()
+    if n10 >= 2u64 && s10[n10 - 2u64] == '\\' && s10[n10 - 1u64] == '*' {
+        let bs_end: u64 = n10 - 2u64
+        let bs_count: u64 = 0u64
+        while bs_count < bs_end && s10[bs_end - 1u64 - bs_count] == '\\' {
+            bs_count += 1u64
+        }
+        if (bs_count % 2u64) == 0u64 && bs_count == 0u64 {
+            let _ = s10.pop() catch { std.NotFound { .. } => 0u32 }
+            let _ = s10.pop() catch { std.NotFound { .. } => 0u32 }
+            s10.push(GI_TRAILING_WILDCARD)
+        }
+    }
+
+    // Step 12: /\\\\\\(?=[$.|*+(){^])/g -> \
+    let s12: Vec<u32> = Vec.with_capacity<u32>(s10.len())
+    let n10b: u64 = s10.len()
+    i = 0u64
+    while i < n10b {
+        if i + 3u64 < n10b
+            && s10[i] == '\\' && s10[i + 1u64] == '\\' && s10[i + 2u64] == '\\'
+            && gi_is_step3_meta(s10[i + 3u64]) && s10[i + 3u64] != '\\'
+        {
+            s12.push('\\')
+            i += 3u64
+        } else {
+            s12.push(s10[i])
+            i += 1u64
+        }
+    }
+
+    // Step 13: /\\\\/g -> \
+    let s13: Vec<u32> = Vec.with_capacity<u32>(s12.len())
+    let n12: u64 = s12.len()
+    i = 0u64
+    while i < n12 {
+        if i + 1u64 < n12 && s12[i] == '\\' && s12[i + 1u64] == '\\' {
+            s13.push('\\')
+            i += 2u64
+        } else {
+            s13.push(s12[i])
+            i += 1u64
+        }
+    }
+
+    // Step 14: \\\[ is already \[, keep as is.
+    // Step 15: DIRECT ending anchor
+    let n13: u64 = s13.len()
+    if n13 > 0u64 {
+        let last: u32 = s13[n13 - 1u64]
+        if last != GI_TRAILING_WILDCARD && last != GI_TRAILING_DOUBLESTAR {
+            if last == '/' {
+                s13.push('$')
+            } else {
+                let end_s: [u8] = "(?=$|\\/$)"
+                for r in 0u64..end_s.len { s13.push(end_s[r].to_u32()) }
+            }
+        }
+    }
+
+    // Restore placeholders
+    if sources.len() == 0u64 {
+        return gi_cps_to_str(s13.view_of())
+    }
+    let final_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s13.len() + 16u64)
+    let n13b: u64 = s13.len()
+    i = 0u64
+    while i < n13b {
+        if s13[i] == GI_PLACEHOLDER {
+            let j: u64 = i + 1u64
+            let id: u64 = 0u64
+            let has_d: bool = false
+            while j < n13b && s13[j] >= '0' && s13[j] <= '9' {
+                has_d = true
+                id = id * 10u64 + ((s13[j] - '0').to_u64())
+                j += 1u64
+            }
+            if has_d && j < n13b && s13[j] == GI_PLACEHOLDER && id < sources.len() {
+                final_b.push_str(sources[id])
+                i = j + 1u64
+                continue
+            }
+        }
+        gi_push_cp(mut final_b, s13[i])
+        i += 1u64
+    }
+    final_b.to_str() catch { std.Malformed { .. } => GI_NEVER_MATCH }
+}
+
+priv fn gi_replace_trailing_markers(prefix: str) -> str {
+    let cps: Vec<u32> = gi_to_cps(prefix)
+    let n: u64 = cps.len()
+    if n == 0u64 { return "" }
+    let last: u32 = cps[n - 1u64]
+    if last == GI_TRAILING_WILDCARD {
+        let has_pfx: bool = false
+        let head_end: u64 = n - 1u64
+        if head_end >= 1u64 && cps[head_end - 1u64] == '^' {
+            has_pfx = true
+        } else if head_end >= 2u64 && cps[head_end - 2u64] == '\\' && cps[head_end - 1u64] == '/' {
+            has_pfx = true
+        }
+        let head: str = gi_cps_to_str(cps[0..head_end])
+        if has_pfx {
+            return "${head}[^/]+(?=$|\\/$)"
+        }
+        return "${head}[^/]*(?=$|\\/$)"
+    }
+    if last == GI_TRAILING_DOUBLESTAR {
+        let head: str = gi_cps_to_str(cps[0..(n - 1u64)])
+        return "${head}[\\s\\S]"
+    }
+    prefix.clone()
+}
+
+priv fn gi_check_source_of(body: str, prefix: str) -> str {
+    let p: str = if body.ends_with("/") {
+        gi_make_regex_prefix(body[0..(body.len() - 1u64)])
+    } else {
+        prefix
+    }
+    let cps: Vec<u32> = gi_to_cps(p)
+    let n: u64 = cps.len()
+    if n == 0u64 { return GI_NEVER_MATCH }
+    let last: u32 = cps[n - 1u64]
+    let head: str = gi_cps_to_str(cps[0..(n - 1u64)])
+    if last == GI_TRAILING_WILDCARD {
+        return "${head}$"
+    }
+    if last == GI_TRAILING_DOUBLESTAR {
+        return head
+    }
+    GI_NEVER_MATCH
+}
+
+priv fn gi_matches_basename(body: str) -> bool {
+    let b: [u8] = body
+    for i in 0u64..b.len {
+        if b[i] == '/' {
+            return i == b.len - 1u64
+        }
+    }
+    true
+}
+
+pub fn gi_basename_of(path: str) -> str {
+    let b: [u8] = path
+    if b.len == 0u64 { return "" }
+    let end: u64 = b.len - 1u64
+    let start_scan: u64 = if b[end] == '/' {
+        if end == 0u64 { return path.clone() }
+        end - 1u64
+    } else {
+        end
+    }
+    let k: u64 = start_scan + 1u64
+    while k > 0u64 {
+        k -= 1u64
+        if b[k] == '/' {
+            return path[(k + 1u64)..b.len].clone()
+        }
+    }
+    path.clone()
+}
+
+pub fn gi_parent_of(path: str) -> str {
+    let b: [u8] = path
+    if b.len == 0u64 { return "" }
+    let has_double: bool = false
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == '/' && b[i + 1u64] == '/' {
+            has_double = true
+            break
+        }
+    }
+    if b[0] == '/' || has_double {
+        let parts: Vec<str> = []
+        let s0: u64 = 0u64
+        for i in 0u64..(b.len + 1u64) {
+            if i == b.len || b[i] == '/' {
+                if i > s0 { parts.push(path[s0..i].clone()) }
+                s0 = i + 1u64
+            }
+        }
+        if parts.len() <= 1u64 { return "" }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+        for p in 0u64..(parts.len() - 1u64) {
+            out.push_str(parts[p])
+            out.push_byte('/')
+        }
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    let end: u64 = b.len - 1u64
+    let scan_from: u64 = if b[end] == '/' {
+        if end == 0u64 { return "" }
+        end - 1u64
+    } else {
+        end
+    }
+    let k: u64 = scan_from + 1u64
+    while k > 0u64 {
+        k -= 1u64
+        if b[k] == '/' {
+            return path[0..(k + 1u64)].clone()
+        }
+    }
+    ""
+}
+
+priv fn gi_has_trailing_backslash(s: str) -> bool {
+    let b: [u8] = s
+    let count: u64 = 0u64
+    while count < b.len && b[b.len - count - 1u64] == '\\' {
+        count += 1u64
+    }
+    (count % 2u64) == 1u64
+}
+
+priv fn gi_trim_end(body: str, strip_line_end: bool) -> str {
+    let b: [u8] = body
+    let line_end: u64 = b.len
+    let end_p: u64 = line_end
+    loop {
+        if strip_line_end && line_end > 0u64 && b[line_end - 1u64] == '\r' {
+            line_end -= 1u64
+        }
+        end_p = line_end
+        while end_p > 0u64 && b[end_p - 1u64] == ' ' {
+            end_p -= 1u64
+        }
+        if !strip_line_end || end_p == 0u64 || b[end_p - 1u64] != '\n' {
+            break
+        }
+        line_end = end_p - 1u64
+    }
+    if end_p == line_end {
+        return body[0..line_end].clone()
+    }
+    let bs: u64 = 0u64
+    while bs < end_p && b[end_p - bs - 1u64] == '\\' {
+        bs += 1u64
+    }
+    if (bs % 2u64) == 1u64 {
+        let pfx: str = body[0..(end_p - 1u64)]
+        return "${pfx} "
+    }
+    body[0..end_p].clone()
+}
+
+priv fn gi_is_plain_ascii(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c >= 0x80u8 || c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gi_ascii_eq(a: str, b: str, icase: bool) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    if !icase { return a == b }
+    for i in 0u64..ab.len {
+        let ca: u8 = ab[i]
+        let cb: u8 = bb[i]
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn gi_ascii_starts_with(s: str, pfx: str, icase: bool) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = pfx
+    if pb.len > sb.len { return false }
+    if !icase { return s.starts_with(pfx) }
+    for i in 0u64..pb.len {
+        let ca: u8 = sb[i]
+        let cb: u8 = pb[i]
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn gi_ascii_ends_with(s: str, sfx: str, icase: bool) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = sfx
+    if pb.len > sb.len { return false }
+    if !icase { return s.ends_with(sfx) }
+    let off: u64 = sb.len - pb.len
+    for i in 0u64..pb.len {
+        let ca: u8 = sb[off + i]
+        let cb: u8 = pb[i]
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn gi_ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let any_upper: bool = false
+    for i in 0u64..b.len {
+        if b[i] >= 'A' && b[i] <= 'Z' { any_upper = true; break }
+    }
+    if !any_upper { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Extracts the longest static ASCII directory prefix from `body`, or `""` if unscoped.
+/// E.g. `examples/cms-wordpress/**/.next` -> `"examples/cms-wordpress"`.
+priv fn gi_extract_scope_key(body: str, bn: bool, ignore_case: bool) -> str {
+    if bn { return "" }
+    let s: str = if body.starts_with("/") { body[1..body.len()] } else { body }
+    let b: [u8] = s
+    let last_slash: u64 = 0u64
+    let has_slash: bool = false
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c >= 0x80u8 || c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' {
+            break
+        }
+        if c == '/' {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    if !has_slash || last_slash == 0u64 { return "" }
+    let pfx: str = s[0..last_slash].clone()
+    if ignore_case { gi_ascii_lower_str(pfx) } else { pfx }
+}
+
+priv fn gi_is_single_dot_ext(lit: str) -> bool {
+    let b: [u8] = lit
+    if b.len < 2u64 || b[0] != '.' { return false }
+    for i in 1u64..b.len {
+        if b[i] == '.' || b[i] == '/' { return false }
+    }
+    true
+}
+
+priv fn gi_last_ext_slice(name: str) -> str {
+    let b: [u8] = name
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '.' {
+            if i + 1u64 < b.len {
+                return name[i..b.len]
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn gi_ascii_contains(hay: str, needle: str, icase: bool) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if nb.len > hb.len { return false }
+    if !icase { return hay.contains(needle) }
+    let limit: u64 = hb.len - nb.len
+    let n0: u8 = nb[0]
+    let ln0: u8 = if n0 >= 'A' && n0 <= 'Z' { n0 + 32u8 } else { n0 }
+    let i: u64 = 0u64
+    while i <= limit {
+        let c0: u8 = hb[i]
+        let lc0: u8 = if c0 >= 'A' && c0 <= 'Z' { c0 + 32u8 } else { c0 }
+        if lc0 == ln0 {
+            let ok: bool = true
+            let j: u64 = 1u64
+            while j < nb.len {
+                let ch: u8 = hb[i + j]
+                let cn: u8 = nb[j]
+                let lch: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+                let lcn: u8 = if cn >= 'A' && cn <= 'Z' { cn + 32u8 } else { cn }
+                if lch != lcn { ok = false; break }
+                j += 1u64
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Extracts the longest mandatory pure-ASCII literal chunk from a gitignore `body`.
+/// Handles `\x` escapes and `[Xx]` opposite-case ASCII pairs when `ignore_case` is true.
+priv fn gi_extract_must_contain(body: str, ignore_case: bool) -> str {
+    let b: [u8] = body
+    let best: str = ""
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == '*' || c == '?' || c == '/' {
+            if cur.len() > best.len() {
+                best = cur.to_str() catch { std.Malformed { .. } => best }
+            }
+            cur = std.bytes.Bytes.with_capacity(b.len - i)
+            i += 1u64
+            continue
+        }
+        if c == '\\' {
+            if i + 1u64 < b.len && b[i + 1u64] < 0x80u8 {
+                let esc: u8 = b[i + 1u64]
+                if esc == '/' {
+                    if cur.len() > best.len() {
+                        best = cur.to_str() catch { std.Malformed { .. } => best }
+                    }
+                    cur = std.bytes.Bytes.with_capacity(b.len - i)
+                } else {
+                    cur.push_byte(esc)
+                }
+                i += 2u64
+                continue
+            }
+            return ""
+        }
+        if c == '[' {
+            if ignore_case && i + 3u64 < b.len && b[i + 3u64] == ']' {
+                let c1: u8 = b[i + 1u64]
+                let c2: u8 = b[i + 2u64]
+                let l1: u8 = if c1 >= 'A' && c1 <= 'Z' { c1 + 32u8 } else { c1 }
+                let l2: u8 = if c2 >= 'A' && c2 <= 'Z' { c2 + 32u8 } else { c2 }
+                if l1 >= 'a' && l1 <= 'z' && l1 == l2 {
+                    cur.push_byte(l1)
+                    i += 4u64
+                    continue
+                }
+            }
+            return ""
+        }
+        if c == ']' || c >= 0x80u8 {
+            return ""
+        }
+        cur.push_byte(c)
+        i += 1u64
+    }
+    if cur.len() > best.len() {
+        best = cur.to_str() catch { std.Malformed { .. } => best }
+    }
+    best
+}
+
+/// Classifies a normalized gitignore rule body into a provably-identical zero-alloc fast path.
+priv fn gi_classify_fast_path(body: str, bn: bool) -> (u8, str, str) {
+    if body.is_empty() { return (0u8, "", "") }
+    let is_dir: bool = body.ends_with("/")
+    let core: str = if is_dir { body[0..(body.len() - 1u64)] } else { body }
+    if core.is_empty() { return (0u8, "", "") }
+    if bn {
+        if gi_is_plain_ascii(core) {
+            return (if is_dir { 2u8 } else { 1u8 }, core.clone(), "")
+        }
+        if core.starts_with("*") && core.len() > 1u64 {
+            let tail: str = core[1..core.len()]
+            if gi_is_plain_ascii(tail) {
+                return (if is_dir { 4u8 } else { 3u8 }, tail.clone(), "")
+            }
+        }
+        if !is_dir && core.ends_with("*") && core.len() > 1u64 {
+            let head: str = core[0..(core.len() - 1u64)]
+            if gi_is_plain_ascii(head) {
+                return (5u8, head.clone(), "")
+            }
+        }
+        return (0u8, "", "")
+    }
+    let anch: str = if core.starts_with("/") { core[1..core.len()] } else { core }
+    if !anch.is_empty() && !anch.starts_with("/") && gi_is_plain_ascii(anch) {
+        return (if is_dir { 7u8 } else { 6u8 }, anch.clone(), "")
+    }
+    // Check rebased nested gitignore pattern: `<plain_dir>/**/<leaf>` (produced by globby applyBaseToPattern)
+    let ab: [u8] = anch
+    let marker: i64 = -1i64
+    if ab.len >= 5u64 {
+        for i in 0u64..(ab.len - 4u64) {
+            if ab[i] == '/' && ab[i + 1u64] == '*' && ab[i + 2u64] == '*' && ab[i + 3u64] == '/' {
+                marker = i.to_i64()
+                break
+            }
+        }
+    }
+    if marker > 0i64 {
+        let m_u: u64 = marker.to_u64()
+        let scope_dir: str = anch[0..m_u]
+        let leaf: str = anch[(m_u + 4u64)..ab.len]
+        if !scope_dir.is_empty() && !scope_dir.starts_with("/") && gi_is_plain_ascii(scope_dir)
+            && !leaf.is_empty() && !leaf.contains("/")
+        {
+            let scope_pfx: str = "${scope_dir}/"
+            if gi_is_plain_ascii(leaf) {
+                return (if is_dir { 9u8 } else { 8u8 }, leaf.clone(), scope_pfx)
+            }
+            if leaf.starts_with("*") && leaf.len() > 1u64 {
+                let tail: str = leaf[1..leaf.len()]
+                if gi_is_plain_ascii(tail) {
+                    return (if is_dir { 11u8 } else { 10u8 }, tail.clone(), scope_pfx)
+                }
+            }
+            if !is_dir && leaf.ends_with("*") && leaf.len() > 1u64 {
+                let head: str = leaf[0..(leaf.len() - 1u64)]
+                if gi_is_plain_ascii(head) {
+                    return (12u8, head.clone(), scope_pfx)
+                }
+            }
+        }
+    }
+    (0u8, "", "")
+}
+
+priv fn gi_rule_match_fast(rule: view GitIgnoreRule, path: str, bn: str) -> (bool, bool) {
+    // Returns (handled, matched).
+    let fk: u8 = rule.fp_kind
+    if fk == 0u8 { return (false, false) }
+    if fk <= 5u8 {
+        let t_is_dir: bool = bn.ends_with("/")
+        let t_clean: str = if t_is_dir && bn.len() > 0u64 { bn[0..(bn.len() - 1u64)] } else { bn }
+        if fk == 1u8 {
+            return (true, gi_ascii_eq(t_clean, rule.fp_lit, rule.ignore_case))
+        }
+        if fk == 2u8 {
+            return (true, t_is_dir && gi_ascii_eq(t_clean, rule.fp_lit, rule.ignore_case))
+        }
+        if fk == 3u8 {
+            return (true, gi_ascii_ends_with(t_clean, rule.fp_lit, rule.ignore_case))
+        }
+        if fk == 4u8 {
+            return (true, t_is_dir && gi_ascii_ends_with(t_clean, rule.fp_lit, rule.ignore_case))
+        }
+        return (true, gi_ascii_starts_with(t_clean, rule.fp_lit, rule.ignore_case))
+    }
+    let t_is_dir: bool = path.ends_with("/")
+    let t_clean: str = if t_is_dir && path.len() > 0u64 { path[0..(path.len() - 1u64)] } else { path }
+    if fk == 6u8 {
+        return (true, gi_ascii_eq(t_clean, rule.fp_lit, rule.ignore_case))
+    }
+    if fk == 7u8 {
+        return (true, t_is_dir && gi_ascii_eq(t_clean, rule.fp_lit, rule.ignore_case))
+    }
+    // Scoped `base/**/leaf` fast paths (fk 8..12)
+    if !gi_ascii_starts_with(path, rule.fp_scope, rule.ignore_case) {
+        return (true, false)
+    }
+    if path.len() <= rule.fp_scope.len() {
+        return (true, false)
+    }
+    if (fk == 9u8 || fk == 11u8) && !t_is_dir {
+        return (true, false)
+    }
+    let leaf: str = gi_basename_of(t_clean.clone())
+    if fk == 8u8 || fk == 9u8 {
+        return (true, gi_ascii_eq(leaf, rule.fp_lit, rule.ignore_case))
+    }
+    if fk == 10u8 || fk == 11u8 {
+        return (true, gi_ascii_ends_with(leaf, rule.fp_lit, rule.ignore_case))
+    }
+    if fk == 12u8 {
+        return (true, gi_ascii_starts_with(leaf, rule.fp_lit, rule.ignore_case))
+    }
+    (false, false)
+}
+
+priv fn gi_create_rule(
+    pattern: str,
+    ignore_case: bool,
+    strip_line_end: bool,
+    strip_bom: bool,
+) -> Option<GitIgnoreRule> {
+    if pattern.is_empty() { return .None }
+    let body: str = pattern.clone()
+    if strip_bom && body.len() >= 3u64
+        && body.byte(0u64) == 0xefu8 && body.byte(1u64) == 0xbbu8 && body.byte(2u64) == 0xbfu8
+    {
+        body = body[3..body.len()].clone()
+    }
+    if body.is_empty() || body.starts_with("#") {
+        return .None
+    }
+    let negative: bool = false
+    if body.starts_with("!") {
+        negative = true
+        body = body[1..body.len()].clone()
+    }
+    if body.is_empty() { return .None }
+    let last: u8 = body.byte(body.len() - 1u64)
+    if last == ' ' || (strip_line_end && (last == '\r' || last == '\n')) {
+        body = gi_trim_end(body, strip_line_end)
+    }
+    if body.is_empty() || gi_has_trailing_backslash(body) {
+        return .None
+    }
+    if body.starts_with("\\!") {
+        body = body[1..body.len()].clone()
+    } else if body.starts_with("\\#") {
+        body = body[1..body.len()].clone()
+    }
+    let bn: bool = gi_matches_basename(body)
+    let is_dir_only: bool = body.ends_with("/")
+    let (fp_kind, fp_lit, fp_scope) = gi_classify_fast_path(body, bn)
+    let must_contain: str = if fp_kind == 0u8 { gi_extract_must_contain(body, ignore_case) } else { "" }
+    let prefix: str = if fp_kind == 0u8 { gi_make_regex_prefix(body) } else { "" }
+    let dummy: Rx = Rx {
+        code: [], classes: [], start_pc: 0u32, anchored_start: true,
+        ignore_case, never_matches: true, too_deep: false, is_exact: false, exact_lit: "",
+    }
+    let dummy2: Rx = Rx {
+        code: [], classes: [], start_pc: 0u32, anchored_start: true,
+        ignore_case, never_matches: true, too_deep: false, is_exact: false, exact_lit: "",
+    }
+    .Some(GitIgnoreRule {
+        pattern: pattern.clone()
+        body: body.clone()
+        ignore_case
+        negative
+        regex_prefix: prefix
+        basename_only: bn
+        fp_kind
+        fp_lit
+        fp_scope
+        is_dir_only
+        must_contain
+        has_regex: false
+        regex: dummy
+        has_check_regex: false
+        check_regex: dummy2
+    })
+}
+
+pub fn gi_is_not_relative(path: str) -> bool {
+    let b: [u8] = path
+    if b.len == 0u64 { return true }
+    if b[0] == '/' { return true }
+    if b[0] != '.' { return false }
+    if b.len == 1u64 { return true }
+    if b[1] == '/' { return true }
+    if b[1] != '.' { return false }
+    b.len == 2u64 || b[2] == '/'
+}
+
+pub fn gi_is_path_valid(path: str) -> bool {
+    !path.is_empty() && !gi_is_not_relative(path)
+}
+
+pub fn GitIgnore.new(ignore_case: bool) -> GitIgnore {
+    GitIgnore {
+        rules: []
+        ignore_case
+        strict_path_check: false
+        basename_count: 0u64
+        ignore_cache: Map.new()
+        test_cache: Map.new()
+        scope_bucket_ids: Map.new()
+        scope_buckets: []
+        exact_bn_map: Map.new()
+        exact_bn_dir_map: Map.new()
+        ext_map: Map.new()
+        ext_dir_map: Map.new()
+        unscoped_slow_rules: []
+        buckets_ready: false
+    }
+}
+
+pub fn GitIgnore.add_pattern(mut gi: GitIgnore, pattern: str) -> bool {
+    let strip_bom: bool = gi.rules.len() == 0u64
+    match gi_create_rule(pattern, gi.ignore_case, true, strip_bom) {
+        .Some(rule) => {
+            if rule.basename_only {
+                gi.basename_count += 1u64
+            }
+            gi.rules.push(rule)
+            gi.ignore_cache = Map.new()
+            gi.test_cache = Map.new()
+            gi.buckets_ready = false
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn GitIgnore.add_patterns(mut gi: GitIgnore, patterns: [str]) {
+    let added: bool = false
+    for i in 0u64..patterns.len {
+        let strip_bom: bool = i == 0u64
+        match gi_create_rule(patterns[i], gi.ignore_case, true, strip_bom) {
+            .Some(rule) => {
+                if rule.basename_only {
+                    gi.basename_count += 1u64
+                }
+                gi.rules.push(rule)
+                added = true
+            }
+            .None => {}
+        }
+    }
+    if added {
+        gi.ignore_cache = Map.new()
+        gi.test_cache = Map.new()
+        gi.buckets_ready = false
+    }
+}
+
+pub fn GitIgnore.add_text(mut gi: GitIgnore, content: str) {
+    let s: str = if content.ends_with("\r") { content[0..(content.len() - 1u64)].clone() } else { content.clone() }
+    let lines: Vec<str> = s.split("\n")
+    let added: bool = false
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].clone()
+        if line.ends_with("\r") {
+            line = line[0..(line.len() - 1u64)].clone()
+        }
+        if line.is_empty() { continue }
+        let strip_bom: bool = (i == 0u64) && content.len() >= 3u64
+            && content.byte(0u64) == 0xefu8 && content.byte(1u64) == 0xbbu8 && content.byte(2u64) == 0xbfu8
+        match gi_create_rule(line, gi.ignore_case, false, strip_bom) {
+            .Some(rule) => {
+                if rule.basename_only {
+                    gi.basename_count += 1u64
+                }
+                gi.rules.push(rule)
+                added = true
+            }
+            .None => {}
+        }
+    }
+    if added {
+        gi.ignore_cache = Map.new()
+        gi.test_cache = Map.new()
+        gi.buckets_ready = false
+    }
+}
+
+priv fn gi_ensure_regex(mut rule: GitIgnoreRule) {
+    if !rule.has_regex {
+        let pfx: str = if rule.regex_prefix.is_empty() { gi_make_regex_prefix(rule.body) } else { rule.regex_prefix }
+        let full: str = gi_replace_trailing_markers(pfx)
+        rule.regex = rx_compile(full, rule.ignore_case)
+        rule.has_regex = true
+    }
+}
+
+priv fn gi_ensure_check_regex(mut rule: GitIgnoreRule) {
+    if !rule.has_check_regex {
+        let pfx: str = if rule.regex_prefix.is_empty() { gi_make_regex_prefix(rule.body) } else { rule.regex_prefix }
+        let full: str = gi_check_source_of(rule.body, pfx)
+        rule.check_regex = rx_compile(full, rule.ignore_case)
+        rule.has_check_regex = true
+    }
+}
+
+priv fn gi_ensure_buckets(mut gi: GitIgnore) {
+    if gi.buckets_ready { return }
+    gi.scope_bucket_ids = Map.new()
+    gi.scope_buckets = []
+    gi.exact_bn_map = Map.new()
+    gi.exact_bn_dir_map = Map.new()
+    gi.ext_map = Map.new()
+    gi.ext_dir_map = Map.new()
+    gi.unscoped_slow_rules = []
+    let n: u64 = gi.rules.len()
+    for i in 0u64..n {
+        let key: str = gi_extract_scope_key(gi.rules[i].body, gi.rules[i].basename_only, gi.ignore_case)
+        if key.is_empty() {
+            let fk: u8 = gi.rules[i].fp_kind
+            if fk == 1u8 {
+                let k: str = if gi.ignore_case { gi_ascii_lower_str(gi.rules[i].fp_lit) } else { gi.rules[i].fp_lit.clone() }
+                gi.exact_bn_map.insert(k, i)
+            } else if fk == 2u8 {
+                let k: str = if gi.ignore_case { gi_ascii_lower_str(gi.rules[i].fp_lit) } else { gi.rules[i].fp_lit.clone() }
+                gi.exact_bn_dir_map.insert(k, i)
+            } else if fk == 3u8 && gi_is_single_dot_ext(gi.rules[i].fp_lit) {
+                let k: str = if gi.ignore_case { gi_ascii_lower_str(gi.rules[i].fp_lit) } else { gi.rules[i].fp_lit.clone() }
+                gi.ext_map.insert(k, i)
+            } else if fk == 4u8 && gi_is_single_dot_ext(gi.rules[i].fp_lit) {
+                let k: str = if gi.ignore_case { gi_ascii_lower_str(gi.rules[i].fp_lit) } else { gi.rules[i].fp_lit.clone() }
+                gi.ext_dir_map.insert(k, i)
+            } else {
+                gi.unscoped_slow_rules.push(i)
+            }
+        } else {
+            match gi.scope_bucket_ids.get_cloned_str(key) {
+                .Some(bid) => {
+                    gi.scope_buckets[bid].push(i)
+                }
+                .None => {
+                    let bid: u64 = gi.scope_buckets.len()
+                    let v: Vec<u64> = []
+                    v.push(i)
+                    gi.scope_buckets.push(v)
+                    gi.scope_bucket_ids.insert(key, bid)
+                }
+            }
+        }
+    }
+    gi.buckets_ready = true
+}
+
+priv fn gi_test_one_rule(mut gi: GitIgnore, idx: u64, path: str, bn: str, path_is_dir: bool, shortcut: bool) -> bool fails { RxLimitError } {
+    if gi.rules[idx].is_dir_only && !path_is_dir {
+        return false
+    }
+    let (handled, matched) = gi_rule_match_fast(gi.rules[idx], path, bn)
+    if handled {
+        return matched
+    }
+    let target: str = if shortcut && gi.rules[idx].basename_only { bn } else { path }
+    if !gi.rules[idx].must_contain.is_empty()
+        && !gi_ascii_contains(target, gi.rules[idx].must_contain, gi.rules[idx].ignore_case)
+    {
+        return false
+    }
+    gi_ensure_regex(mut gi.rules[idx])
+    rx_test(gi.rules[idx].regex, target)?
+}
+
+priv fn gi_eval_with_bids(
+    mut gi: GitIgnore,
+    path: str,
+    bn: str,
+    bn_clean: str,
+    path_is_dir: bool,
+    dir_bids: [u64],
+    extra_dir_bid: Option<u64>,
+) -> GitIgnoreTestResult fails { RxLimitError } {
+    let n: u64 = gi.rules.len()
+    if n == 0u64 {
+        return GitIgnoreTestResult { ignored: false, unignored: false }
+    }
+    let shortcut: bool = (gi.basename_count * 2u64) >= n
+    let has_best: bool = false
+    let best_idx: u64 = 0u64
+
+    // 1. O(1) unscoped basename & single-dot extension lookups (exact max rule index per key).
+    let bn_key: str = if gi.ignore_case { gi_ascii_lower_str(bn_clean) } else { bn_clean.clone() }
+    if gi.exact_bn_map.get_cloned_str(bn_key) is .Some(ridx) {
+        if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+    }
+    if path_is_dir {
+        if gi.exact_bn_dir_map.get_cloned_str(bn_key) is .Some(ridx) {
+            if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+        }
+    }
+    let ext_key: str = gi_last_ext_slice(bn_key)
+    if !ext_key.is_empty() {
+        if gi.ext_map.get_cloned_str(ext_key) is .Some(ridx) {
+            if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+        }
+        if path_is_dir {
+            if gi.ext_dir_map.get_cloned_str(ext_key) is .Some(ridx) {
+                if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+            }
+        }
+    }
+
+    // 2. Remaining unscoped rules in descending order; stop once below `best_idx`.
+    let u_pos: u64 = gi.unscoped_slow_rules.len()
+    while u_pos > 0u64 {
+        u_pos -= 1u64
+        let ridx: u64 = gi.unscoped_slow_rules[u_pos]
+        if has_best && ridx < best_idx { break }
+        if gi_test_one_rule(mut gi, ridx, path, bn, path_is_dir, shortcut)? {
+            best_idx = ridx
+            has_best = true
+            break
+        }
+    }
+
+    // 3. Exact directory-prefix buckets for every ancestor directory of `path`.
+    if extra_dir_bid is .Some(ebid) {
+        let s_pos: u64 = gi.scope_buckets[ebid].len()
+        while s_pos > 0u64 {
+            s_pos -= 1u64
+            let ridx: u64 = gi.scope_buckets[ebid][s_pos]
+            if has_best && ridx < best_idx { break }
+            if gi_test_one_rule(mut gi, ridx, path, bn, path_is_dir, shortcut)? {
+                best_idx = ridx
+                has_best = true
+                break
+            }
+        }
+    }
+    let nb: u64 = dir_bids.len
+    let bi: u64 = nb
+    while bi > 0u64 {
+        bi -= 1u64
+        let bid: u64 = dir_bids[bi]
+        let s_pos: u64 = gi.scope_buckets[bid].len()
+        while s_pos > 0u64 {
+            s_pos -= 1u64
+            let ridx: u64 = gi.scope_buckets[bid][s_pos]
+            if has_best && ridx < best_idx { break }
+            if gi_test_one_rule(mut gi, ridx, path, bn, path_is_dir, shortcut)? {
+                best_idx = ridx
+                has_best = true
+                break
+            }
+        }
+    }
+
+    if has_best {
+        let neg: bool = gi.rules[best_idx].negative
+        return GitIgnoreTestResult { ignored: !neg, unignored: neg }
+    }
+    GitIgnoreTestResult { ignored: false, unignored: false }
+}
+
+priv fn gi_rule_manager_test(mut gi: GitIgnore, path: str) -> GitIgnoreTestResult fails { RxLimitError } {
+    let n: u64 = gi.rules.len()
+    if n == 0u64 {
+        return GitIgnoreTestResult { ignored: false, unignored: false }
+    }
+    gi_ensure_buckets(mut gi)
+    let path_is_dir: bool = path.ends_with("/")
+    let bn: str = gi_basename_of(path)
+    let bn_clean: str = if path_is_dir && bn.len() > 0u64 { bn[0..(bn.len() - 1u64)].clone() } else { bn.clone() }
+    let dir_bids: Vec<u64> = []
+    if gi.scope_buckets.len() > 0u64 {
+        let pb: [u8] = path
+        let last_slash: u64 = 0u64
+        let has_slash: bool = false
+        for i in 0u64..pb.len {
+            if pb[i] == '/' && i > 0u64 {
+                last_slash = i
+                has_slash = true
+            }
+        }
+        if has_slash {
+            let dir_slice: str = path[0..last_slash].clone()
+            let dir_lc: str = if gi.ignore_case { gi_ascii_lower_str(dir_slice) } else { dir_slice }
+            let db: [u8] = dir_lc
+            for i in 0u64..(db.len + 1u64) {
+                if (i == db.len || db[i] == '/') && i > 0u64 {
+                    if gi.scope_bucket_ids.get_cloned_str(dir_lc[0..i]) is .Some(bid) {
+                        dir_bids.push(bid)
+                    }
+                }
+            }
+        }
+    }
+    gi_eval_with_bids(mut gi, path, bn, bn_clean, path_is_dir, dir_bids.view_of(), .None)?
+}
+
+/// Computes matching directory-prefix bucket IDs once for a directory (with no trailing `/`).
+pub fn GitIgnore.scope_bids_for_dir(mut gi: GitIgnore, dir_rel: str) -> Vec<u64> {
+    gi_ensure_buckets(mut gi)
+    let bids: Vec<u64> = []
+    if dir_rel.is_empty() || gi.scope_buckets.len() == 0u64 {
+        return move bids
+    }
+    let dir_lc: str = if gi.ignore_case { gi_ascii_lower_str(dir_rel) } else { dir_rel.clone() }
+    let db: [u8] = dir_lc
+    for i in 0u64..(db.len + 1u64) {
+        if (i == db.len || db[i] == '/') && i > 0u64 {
+            if gi.scope_bucket_ids.get_cloned_str(dir_lc[0..i]) is .Some(bid) {
+                bids.push(bid)
+            }
+        }
+    }
+    move bids
+}
+
+/// Precompiles all regex rules and initializes lookup buckets so `GitIgnore` can be
+/// safely read concurrently via `view GitIgnore` across worker threads.
+pub fn GitIgnore.precompile_all(mut gi: GitIgnore) {
+    gi_ensure_buckets(mut gi)
+    let n: u64 = gi.rules.len()
+    for i in 0u64..n {
+        if gi.rules[i].fp_kind == 0u8 && !gi.rules[i].has_regex {
+            gi_ensure_regex(mut gi.rules[i])
+        }
+    }
+}
+
+priv fn gi_test_one_rule_ro(gi: view GitIgnore, idx: u64, path: str, bn: str, path_is_dir: bool, shortcut: bool) -> bool fails { RxLimitError } {
+    if gi.rules[idx].is_dir_only && !path_is_dir {
+        return false
+    }
+    let (handled, matched) = gi_rule_match_fast(gi.rules[idx], path, bn)
+    if handled {
+        return matched
+    }
+    let target: str = if shortcut && gi.rules[idx].basename_only { bn } else { path }
+    if !gi.rules[idx].must_contain.is_empty()
+        && !gi_ascii_contains(target, gi.rules[idx].must_contain, gi.rules[idx].ignore_case)
+    {
+        return false
+    }
+    if !gi.rules[idx].has_regex { return false }
+    rx_test(gi.rules[idx].regex, target)?
+}
+
+priv fn gi_eval_ro(
+    gi: view GitIgnore,
+    path: str,
+    bn: str,
+    bn_clean: str,
+    path_is_dir: bool,
+    dir_bids: [u64],
+    extra_dir_bid: Option<u64>,
+) -> bool fails { RxLimitError } {
+    let n: u64 = gi.rules.len()
+    if n == 0u64 { return false }
+    let shortcut: bool = (gi.basename_count * 2u64) >= n
+    let has_best: bool = false
+    let best_idx: u64 = 0u64
+
+    let bn_key: str = if gi.ignore_case { gi_ascii_lower_str(bn_clean) } else { bn_clean.clone() }
+    if gi.exact_bn_map.get_cloned_str(bn_key) is .Some(ridx) {
+        if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+    }
+    if path_is_dir {
+        if gi.exact_bn_dir_map.get_cloned_str(bn_key) is .Some(ridx) {
+            if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+        }
+    }
+    let ext_key: str = gi_last_ext_slice(bn_key)
+    if !ext_key.is_empty() {
+        if gi.ext_map.get_cloned_str(ext_key) is .Some(ridx) {
+            if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+        }
+        if path_is_dir {
+            if gi.ext_dir_map.get_cloned_str(ext_key) is .Some(ridx) {
+                if !has_best || ridx > best_idx { best_idx = ridx; has_best = true }
+            }
+        }
+    }
+
+    let u_pos: u64 = gi.unscoped_slow_rules.len()
+    while u_pos > 0u64 {
+        u_pos -= 1u64
+        let ridx: u64 = gi.unscoped_slow_rules[u_pos]
+        if has_best && ridx < best_idx { break }
+        if gi_test_one_rule_ro(gi, ridx, path, bn, path_is_dir, shortcut)? {
+            best_idx = ridx
+            has_best = true
+            break
+        }
+    }
+
+    if extra_dir_bid is .Some(ebid) {
+        let s_pos: u64 = gi.scope_buckets[ebid].len()
+        while s_pos > 0u64 {
+            s_pos -= 1u64
+            let ridx: u64 = gi.scope_buckets[ebid][s_pos]
+            if has_best && ridx < best_idx { break }
+            if gi_test_one_rule_ro(gi, ridx, path, bn, path_is_dir, shortcut)? {
+                best_idx = ridx
+                has_best = true
+                break
+            }
+        }
+    }
+    let bi: u64 = dir_bids.len
+    while bi > 0u64 {
+        bi -= 1u64
+        let bid: u64 = dir_bids[bi]
+        let s_pos: u64 = gi.scope_buckets[bid].len()
+        while s_pos > 0u64 {
+            s_pos -= 1u64
+            let ridx: u64 = gi.scope_buckets[bid][s_pos]
+            if has_best && ridx < best_idx { break }
+            if gi_test_one_rule_ro(gi, ridx, path, bn, path_is_dir, shortcut)? {
+                best_idx = ridx
+                has_best = true
+                break
+            }
+        }
+    }
+
+    if has_best {
+        return !gi.rules[best_idx].negative
+    }
+    false
+}
+
+/// Read-only version of `scope_bids_for_dir` (requires `precompile_all()`).
+pub fn GitIgnore.scope_bids_for_dir_ro(gi: view GitIgnore, dir_rel: str) -> Vec<u64> {
+    let bids: Vec<u64> = []
+    if dir_rel.is_empty() || gi.scope_buckets.len() == 0u64 {
+        return move bids
+    }
+    let dir_lc: str = if gi.ignore_case { gi_ascii_lower_str(dir_rel) } else { dir_rel.clone() }
+    let db: [u8] = dir_lc
+    for i in 0u64..(db.len + 1u64) {
+        if (i == db.len || db[i] == '/') && i > 0u64 {
+            if gi.scope_bucket_ids.get_cloned_str(dir_lc[0..i]) is .Some(bid) {
+                bids.push(bid)
+            }
+        }
+    }
+    move bids
+}
+
+/// Read-only file leaf check for parallel walkers (requires `precompile_all()`).
+pub fn GitIgnore.ignores_file_in_dir_ro(gi: view GitIgnore, path: str, nm: str, dir_bids: [u64]) -> bool fails { RxLimitError } {
+    if gi.rules.len() == 0u64 || !gi_is_path_valid(path) { return false }
+    gi_eval_ro(gi, path, nm, nm, false, dir_bids, .None)?
+}
+
+/// Read-only dir leaf check for parallel walkers (requires `precompile_all()`).
+pub fn GitIgnore.ignores_dir_in_dir_ro(gi: view GitIgnore, rel: str, rel_slash: str, nm: str, dir_bids: [u64]) -> bool fails { RxLimitError } {
+    if gi.rules.len() == 0u64 || !gi_is_path_valid(rel_slash) { return false }
+    let extra: Option<u64> = if gi.scope_buckets.len() > 0u64 {
+        let k: str = if gi.ignore_case { gi_ascii_lower_str(rel) } else { rel.clone() }
+        gi.scope_bucket_ids.get_cloned_str(k)
+    } else {
+        .None
+    }
+    let bn_slash: str = "${nm}/"
+    gi_eval_ro(gi, rel_slash, bn_slash, nm, true, dir_bids, extra)?
+}
+
+/// Fast leaf check for files inside a walked directory whose ancestors are clear
+/// and whose `dir_bids` were precomputed via `scope_bids_for_dir(frame.rel_dir)`.
+pub fn GitIgnore.ignores_file_in_dir(mut gi: GitIgnore, path: str, nm: str, dir_bids: [u64]) -> bool fails { RxLimitError } {
+    if gi.rules.len() == 0u64 || !gi_is_path_valid(path) {
+        return false
+    }
+    gi_eval_with_bids(mut gi, path, nm, nm, false, dir_bids, .None)?.ignored
+}
+
+/// Fast leaf check for subdirs inside a walked directory whose ancestors are clear
+/// and whose `dir_bids` were precomputed via `scope_bids_for_dir(frame.rel_dir)`.
+pub fn GitIgnore.ignores_dir_in_dir(mut gi: GitIgnore, rel: str, rel_slash: str, nm: str, dir_bids: [u64]) -> bool fails { RxLimitError } {
+    if gi.rules.len() == 0u64 || !gi_is_path_valid(rel_slash) {
+        return false
+    }
+    let extra: Option<u64> = if gi.scope_buckets.len() > 0u64 {
+        let k: str = if gi.ignore_case { gi_ascii_lower_str(rel) } else { rel.clone() }
+        gi.scope_bucket_ids.get_cloned_str(k)
+    } else {
+        .None
+    }
+    let bn_slash: str = "${nm}/"
+    let res: GitIgnoreTestResult = gi_eval_with_bids(mut gi, rel_slash, bn_slash, nm, true, dir_bids, extra)?
+    let code: u8 = if res.ignored { 2u8 } else if res.unignored { 3u8 } else { 1u8 }
+    gi.test_cache.insert(rel_slash.clone(), code)
+    res.ignored
+}
+
+priv fn gi_test_path_rec(mut gi: GitIgnore, path: str) -> GitIgnoreTestResult fails { RxLimitError } {
+    let is_dir: bool = path.ends_with("/")
+    if is_dir {
+        let cached: Option<u8> = gi.test_cache.get_cloned_str(path)
+        match cached {
+            .Some(code) => {
+                if code == 1u8 { return GitIgnoreTestResult { ignored: false, unignored: false } }
+                if code == 2u8 { return GitIgnoreTestResult { ignored: true, unignored: false } }
+                return GitIgnoreTestResult { ignored: false, unignored: true }
+            }
+            .None => {}
+        }
+    }
+    let parent_p: str = gi_parent_of(path)
+    if !parent_p.is_empty() {
+        let pr: GitIgnoreTestResult = gi_test_path_rec(mut gi, parent_p)?
+        if pr.ignored {
+            if is_dir {
+                gi.test_cache.insert(path.clone(), 2u8)
+            }
+            return pr
+        }
+    }
+    let res: GitIgnoreTestResult = gi_rule_manager_test(mut gi, path)?
+    if is_dir {
+        let code: u8 = if res.ignored { 2u8 } else if res.unignored { 3u8 } else { 1u8 }
+        gi.test_cache.insert(path.clone(), code)
+    }
+    res
+}
+
+pub fn GitIgnore.test(mut gi: GitIgnore, path: str) -> GitIgnoreTestResult fails { RxLimitError } {
+    if !gi_is_path_valid(path) {
+        return GitIgnoreTestResult { ignored: false, unignored: false }
+    }
+    gi_test_path_rec(mut gi, path)?
+}
+
+pub fn GitIgnore.ignores(mut gi: GitIgnore, path: str) -> bool fails { RxLimitError } {
+    gi.test(path)?.ignored
+}
+
+/// Fast path for directory walkers that have already verified every ancestor directory of `path`
+/// is not ignored (skips recursive `gi_parent_of` and `test_cache` overhead).
+pub fn GitIgnore.ignores_leaf(mut gi: GitIgnore, path: str) -> bool fails { RxLimitError } {
+    if !gi_is_path_valid(path) {
+        return false
+    }
+    let res: GitIgnoreTestResult = gi_rule_manager_test(mut gi, path)?
+    if path.ends_with("/") {
+        let code: u8 = if res.ignored { 2u8 } else if res.unignored { 3u8 } else { 1u8 }
+        gi.test_cache.insert(path.clone(), code)
+    }
+    res.ignored
+}
+
+pub fn GitIgnore.check_ignore(mut gi: GitIgnore, path: str) -> GitIgnoreTestResult fails { RxLimitError } {
+    if path.is_empty() || !path.ends_with("/") {
+        return gi.test(path)?
+    }
+    let dir: GitIgnoreTestResult = gi_test_path_rec(mut gi, path)?
+    if dir.ignored {
+        return dir
+    }
+    // testLiteral: only rules ending in '*' (or '*/')
+    let n: u64 = gi.rules.len()
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let body: str = gi.rules[idx].body
+        let blen: u64 = body.len()
+        if blen == 0u64 { continue }
+        let cidx: u64 = if body.byte(blen - 1u64) == '/' {
+            if blen < 2u64 { continue }
+            blen - 2u64
+        } else {
+            blen - 1u64
+        }
+        if body.byte(cidx) != '*' { continue }
+        gi_ensure_check_regex(mut gi.rules[idx])
+        if rx_test(gi.rules[idx].check_regex, path)? {
+            let neg: bool = gi.rules[idx].negative
+            return GitIgnoreTestResult { ignored: !neg, unignored: neg }
+        }
+    }
+    dir
+}

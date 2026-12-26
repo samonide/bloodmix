@@ -1,0 +1,5 @@
+.blood/
+bloodmix
+bloodmix-dev
+*.xml
+bench/out/

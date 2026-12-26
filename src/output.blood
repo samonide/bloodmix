@@ -1,0 +1,1229 @@
+/// Complete output generators matching Repomix 1.19.0 (`outputStyleDecorate.js`, `outputGenerate.js`,
+/// `xmlStyle.js`, `markdownStyle.js`, `plainStyle.js`, `outputStyleUtils.js`, `outputSplit.js`,
+/// and `tokenCountTreeReporter.js`).
+namespace bloodmix
+
+/// Processed file record holding final content bytes and precomputed metrics.
+pub struct FileRecord {
+    pub path: str
+    pub content: Vec<u8>
+    pub orig_idx: u64
+    pub git_changes: u64
+    pub tokens: u64
+    pub utf16_chars: u64
+    pub skipped: bool
+    pub binary_content: bool
+    pub empty_content: bool
+    pub suspicious_issues: u64
+    pub scan_error: str
+}
+
+/// Filters out negated custom ignore patterns (starting with `!`, excluding `!(...)` extglobs), matching Repomix.
+pub fn effective_ignore_patterns(patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in patterns {
+        if !fs_is_negated_ignore_pattern(p) {
+            out.push(p.clone())
+        }
+    }
+    move out
+}
+
+priv fn join_str_vec(items: [str], sep: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items.len * 16u64)
+    for i in 0u64..items.len {
+        if i > 0u64 { b.push_str(sep) }
+        b.push_str(items[i])
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn generate_header(cfg: Config) -> str {
+    let eff_ig: Vec<str> = effective_ignore_patterns(cfg.ignore_custom_patterns.view_of())
+    let has_inc: bool = cfg.include_patterns.len() > 0u64
+    let has_ig: bool = eff_ig.len() > 0u64
+    let is_entire: bool = !has_inc && !has_ig
+
+    let desc: str = if is_entire {
+        "This file is a merged representation of the entire codebase"
+    } else if has_inc && has_ig {
+        "This file is a merged representation of a subset of the codebase, containing specifically included files and files not matching ignore patterns"
+    } else if has_inc {
+        "This file is a merged representation of a subset of the codebase, containing specifically included files"
+    } else {
+        "This file is a merged representation of a subset of the codebase, containing files not matching ignore patterns"
+    }
+
+    let notes: Vec<str> = []
+    if cfg.remove_comments { notes.push("comments have been removed") }
+    if cfg.remove_empty_lines { notes.push("empty lines have been removed") }
+    if cfg.show_line_numbers { notes.push("line numbers have been added") }
+    if cfg.parsable_style {
+        let st: str = cfg.style.as_str()
+        notes.push("content has been formatted for parsing in $st style")
+    }
+    if !cfg.enable_security_check { notes.push("security check has been disabled") }
+
+    if notes.len() > 0u64 {
+        let joined: str = join_str_vec(notes.view_of(), ", ")
+        "$desc, combined into a single document by Repomix.\nThe content has been processed where $joined."
+    } else {
+        "$desc, combined into a single document by Repomix."
+    }
+}
+
+pub fn generate_summary_purpose(cfg: Config) -> str {
+    let eff_ig: Vec<str> = effective_ignore_patterns(cfg.ignore_custom_patterns.view_of())
+    let is_entire: bool = cfg.include_patterns.len() == 0u64 && eff_ig.len() == 0u64
+    if is_entire {
+        "This file contains a packed representation of the entire repository's contents.\nIt is designed to be easily consumable by AI systems for analysis, code review,\nor other automated processes."
+    } else {
+        "This file contains a packed representation of a subset of the repository's contents that is considered the most important context.\nIt is designed to be easily consumable by AI systems for analysis, code review,\nor other automated processes."
+    }
+}
+
+pub const SUMMARY_FILE_FORMAT: str = "The content is organized as follows:\n1. This summary section\n2. Repository information\n3. Directory structure\n4. Repository files (if enabled)"
+
+pub const SUMMARY_FILE_FORMAT_JSON: str = "The content is organized as follows:\n1. This summary section\n2. Repository information\n3. Directory structure\n4. Repository files, each consisting of:\n   - File path as a key\n   - Full contents of the file as the value"
+
+pub fn generate_summary_usage_guidelines(cfg: Config, instruction: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("- This file should be treated as read-only. Any changes should be made to the\n  original repository files, not this packed version.\n- When processing this file, use the file path to distinguish\n  between different files in the repository.\n- Be aware that this file may contain sensitive information. Handle it with\n  the same level of security as you would the original repository.")
+    if !cfg.header_text.is_empty() {
+        b.push_str("\n- Pay special attention to the Repository Description. These contain important context and guidelines specific to this project.")
+    } else if !instruction.is_empty() {
+        b.push_byte('\n')
+    }
+    if !instruction.is_empty() {
+        b.push_str("\n- Pay special attention to the Repository Instruction. These contain important context and guidelines specific to this project.")
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn generate_summary_notes(cfg: Config) -> str {
+    let eff_ig: Vec<str> = effective_ignore_patterns(cfg.ignore_custom_patterns.view_of())
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("- Some files may have been excluded based on .gitignore rules and Repomix's configuration\n- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files")
+    if cfg.include_patterns.len() > 0u64 {
+        b.push_str("\n- Only files matching these patterns are included: ")
+        b.push_str(join_str_vec(cfg.include_patterns.view_of(), ", "))
+    }
+    if eff_ig.len() > 0u64 {
+        b.push_str("\n- Files matching these patterns are excluded: ")
+        b.push_str(join_str_vec(eff_ig.view_of(), ", "))
+    }
+    if cfg.use_gitignore {
+        b.push_str("\n- Files matching patterns in .gitignore are excluded")
+    }
+    if cfg.use_default_patterns {
+        b.push_str("\n- Files matching default ignore patterns are excluded")
+    }
+    if cfg.remove_comments {
+        b.push_str("\n- Code comments have been removed from supported file types")
+    }
+    if cfg.remove_empty_lines {
+        b.push_str("\n- Empty lines have been removed from all files")
+    }
+    if cfg.show_line_numbers {
+        b.push_str("\n- Line numbers have been added to the beginning of each line")
+    }
+    if cfg.parsable_style {
+        b.push_str("\n- Content has been formatted for parsing in ")
+        b.push_str(cfg.style.as_str())
+        b.push_str(" style")
+    }
+    if cfg.truncate_base64 {
+        b.push_str("\n- Long base64 data strings (e.g., data:image/png;base64,...) have been truncated to reduce token count")
+    }
+    if !cfg.enable_security_check {
+        b.push_str("\n- Security check has been disabled - content may contain sensitive information")
+    }
+    if cfg.git_sort_by_changes {
+        b.push_str("\n- Files are sorted by Git change count (files with more changes are at the bottom)")
+    }
+    if cfg.git_include_diffs {
+        b.push_str("\n- Git diffs from the worktree and staged changes are included")
+    }
+    if cfg.git_include_logs {
+        let lc: u64 = if cfg.git_include_logs_count > 0u64 { cfg.git_include_logs_count } else { 50u64 }
+        b.push_str("\n- Git logs ($lc commits) are included to show development patterns")
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// ---------- Trimming helper matching Handlebars `${out.trim()}\n` ----------
+
+priv fn trim_and_add_newline(mut buf: std.bytes.Bytes) -> std.bytes.Bytes {
+    let v: [u8] = buf.view_of()
+    let (ts, te) = bom_strip_and_trim_bounds(v)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity((te - ts) + 1u64)
+    out.push_bytes(v[ts..te])
+    out.push_byte('\n')
+    move out
+}
+
+// ---------- XML rendering (standard Handlebars + parsable fast-xml-builder) ----------
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: [u8]) {
+    let start: u64 = 0u64
+    let n: u64 = s.len
+    for i in 0u64..n {
+        let c: u8 = s[i]
+        if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' {
+            if i > start { out.push_bytes(s[start..i]) }
+            if c == '&' { out.push_str("&amp;") }
+            else if c == '<' { out.push_str("&lt;") }
+            else if c == '>' { out.push_str("&gt;") }
+            else if c == '"' { out.push_str("&quot;") }
+            else { out.push_str("&apos;") }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        out.push_bytes(s[start..n])
+    }
+}
+
+priv fn render_parsable_xml(
+    cfg: Config,
+    tree: [u8],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> std.bytes.Bytes {
+    let est: u64 = 4096u64 + tree.len
+    for i in 0u64..files.len {
+        if !files[i].skipped { est += 40u64 + files[i].path.len() + files[i].content.len() }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    out.push_str("<repomix>")
+    if cfg.file_summary {
+        out.push_str("<file_summary>")
+        push_xml_escaped(mut out, generate_header(cfg))
+        out.push_str("<purpose>")
+        push_xml_escaped(mut out, generate_summary_purpose(cfg))
+        out.push_str("</purpose><file_format>")
+        push_xml_escaped(mut out, SUMMARY_FILE_FORMAT)
+        out.push_str("\n5. Repository files, each consisting of:\n  - File path as an attribute\n  - Full contents of the file</file_format><usage_guidelines>")
+        push_xml_escaped(mut out, generate_summary_usage_guidelines(cfg, instruction))
+        out.push_str("</usage_guidelines><notes>")
+        push_xml_escaped(mut out, generate_summary_notes(cfg))
+        out.push_str("</notes></file_summary>")
+    }
+    if !cfg.header_text.is_empty() {
+        out.push_str("<user_provided_header>")
+        push_xml_escaped(mut out, cfg.header_text)
+        out.push_str("</user_provided_header>")
+    }
+    if cfg.directory_structure {
+        out.push_str("<directory_structure>")
+        push_xml_escaped(mut out, tree)
+        out.push_str("</directory_structure>")
+    }
+    if cfg.files_enabled {
+        out.push_str("<files>This section contains the contents of the repository&apos;s files.")
+        for i in 0u64..files.len {
+            if files[i].skipped { continue }
+            out.push_str("<file path=\"")
+            push_xml_escaped(mut out, files[i].path)
+            out.push_str("\">")
+            push_xml_escaped(mut out, files[i].content.view_of())
+            out.push_str("</file>")
+        }
+        out.push_str("</files>")
+    }
+    if cfg.git_include_diffs {
+        out.push_str("<git_diffs><git_diff_work_tree>")
+        push_xml_escaped(mut out, diffs.work_tree)
+        out.push_str("</git_diff_work_tree><git_diff_staged>")
+        push_xml_escaped(mut out, diffs.staged)
+        out.push_str("</git_diff_staged></git_diffs>")
+    }
+    if cfg.git_include_logs {
+        out.push_str("<git_logs>")
+        for c in logs.commits {
+            out.push_str("<git_log_commit><date>")
+            push_xml_escaped(mut out, c.date)
+            out.push_str("</date><message>")
+            push_xml_escaped(mut out, c.message)
+            out.push_str("</message>")
+            for fp in c.files {
+                out.push_str("<files>")
+                push_xml_escaped(mut out, fp)
+                out.push_str("</files>")
+            }
+            out.push_str("</git_log_commit>")
+        }
+        out.push_str("</git_logs>")
+    }
+    if !instruction.is_empty() {
+        out.push_str("<instruction>")
+        push_xml_escaped(mut out, instruction)
+        out.push_str("</instruction>")
+    }
+    out.push_str("</repomix>")
+    move out
+}
+
+priv fn render_standard_xml(
+    cfg: Config,
+    tree: [u8],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+    omit_file_bodies: bool,
+) -> std.bytes.Bytes {
+    let est: u64 = 4096u64 + tree.len + diffs.work_tree.len() + diffs.staged.len() + instruction.len()
+    for i in 0u64..files.len {
+        if !files[i].skipped {
+            est += 32u64 + files[i].path.len()
+            if !omit_file_bodies { est += files[i].content.len() }
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    if cfg.file_summary {
+        out.push_str(generate_header(cfg))
+        out.push_str("\n\n<file_summary>\nThis section contains a summary of this file.\n\n<purpose>\n")
+        out.push_str(generate_summary_purpose(cfg))
+        out.push_str("\n</purpose>\n\n<file_format>\n")
+        out.push_str(SUMMARY_FILE_FORMAT)
+        out.push_str("\n5. Multiple file entries, each consisting of:\n  - File path as an attribute\n  - Full contents of the file\n</file_format>\n\n<usage_guidelines>\n")
+        out.push_str(generate_summary_usage_guidelines(cfg, instruction))
+        out.push_str("\n</usage_guidelines>\n\n<notes>\n")
+        out.push_str(generate_summary_notes(cfg))
+        out.push_str("\n</notes>\n\n</file_summary>\n\n")
+    }
+    if !cfg.header_text.is_empty() {
+        out.push_str("<user_provided_header>\n")
+        out.push_str(cfg.header_text)
+        out.push_str("\n</user_provided_header>\n\n")
+    }
+    if cfg.directory_structure {
+        out.push_str("<directory_structure>\n")
+        out.push_bytes(tree)
+        out.push_str("\n</directory_structure>\n\n")
+    }
+    if cfg.files_enabled {
+        out.push_str("<files>\nThis section contains the contents of the repository's files.\n\n")
+        for i in 0u64..files.len {
+            if files[i].skipped { continue }
+            out.push_str("<file path=\"")
+            out.push_str(files[i].path)
+            out.push_str("\">\n")
+            if !omit_file_bodies {
+                out.push_bytes(files[i].content.view_of())
+            }
+            out.push_str("\n</file>\n\n")
+        }
+        out.push_str("</files>\n")
+    }
+    out.push_byte('\n')
+    if cfg.git_include_diffs {
+        out.push_str("<git_diffs>\n<git_diff_work_tree>\n")
+        out.push_str(diffs.work_tree)
+        out.push_str("\n</git_diff_work_tree>\n<git_diff_staged>\n")
+        out.push_str(diffs.staged)
+        out.push_str("\n</git_diff_staged>\n</git_diffs>\n")
+    }
+    out.push_byte('\n')
+    if cfg.git_include_logs {
+        out.push_str("<git_logs>\n")
+        for c in logs.commits {
+            out.push_str("<git_log_commit>\n<date>")
+            out.push_str(c.date)
+            out.push_str("</date>\n<message>")
+            out.push_str(c.message)
+            out.push_str("</message>\n<files>\n")
+            for fp in c.files {
+                out.push_str(fp)
+                out.push_byte('\n')
+            }
+            out.push_str("</files>\n</git_log_commit>\n")
+        }
+        out.push_str("</git_logs>\n")
+    }
+    out.push_byte('\n')
+    if !instruction.is_empty() {
+        out.push_str("<instruction>\n")
+        out.push_str(instruction)
+        out.push_str("\n</instruction>\n")
+    }
+    trim_and_add_newline(mut out)
+}
+
+// ---------- Markdown rendering (exact markdownStyle.js + outputStyleUtils.js) ----------
+
+priv fn max_backtick_run(s: [u8]) -> u64 {
+    let best: u64 = 0u64
+    let cur: u64 = 0u64
+    for i in 0u64..s.len {
+        if s[i] == '`' {
+            cur += 1u64
+            if cur > best { best = cur }
+        } else {
+            cur = 0u64
+        }
+    }
+    best
+}
+
+/// Exact port of Repomix `getLanguageFromFilePath` (137 extensions in `outputStyleUtils.js`).
+pub fn markdown_lang_for_path(file_path: str) -> str {
+    let base: str = basename_of(file_path)
+    // Match `basename.split('.').pop()?.toLowerCase()`
+    let bb: [u8] = base
+    let dot: u64 = bb.len
+    let k: u64 = bb.len
+    while k > 0u64 {
+        k -= 1u64
+        if bb[k] == '.' {
+            dot = k
+            break
+        }
+    }
+    let ext: str = if dot < bb.len {
+        std.text.ascii_lower_str(base[(dot + 1u64)..bb.len].clone())
+    } else {
+        std.text.ascii_lower_str(base)
+    }
+    if ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" { return "javascript" }
+    if ext == "ts" || ext == "mts" || ext == "cts" || ext == "tsx" { return "typescript" }
+    if ext == "vue" { return "vue" }
+    if ext == "svelte" { return "svelte" }
+    if ext == "astro" { return "astro" }
+    if ext == "py" || ext == "pyw" || ext == "pyi" { return "python" }
+    if ext == "rb" { return "ruby" }
+    if ext == "erb" { return "erb" }
+    if ext == "java" { return "java" }
+    if ext == "kt" || ext == "kts" { return "kotlin" }
+    if ext == "scala" { return "scala" }
+    if ext == "groovy" { return "groovy" }
+    if ext == "clj" || ext == "cljs" || ext == "cljc" { return "clojure" }
+    if ext == "c" || ext == "h" { return "c" }
+    if ext == "cpp" || ext == "cc" || ext == "cxx" || ext == "hpp" || ext == "hxx" { return "cpp" }
+    if ext == "m" || ext == "mm" { return "objectivec" }
+    if ext == "cs" { return "csharp" }
+    if ext == "fs" || ext == "fsx" || ext == "fsi" { return "fsharp" }
+    if ext == "vb" { return "vb" }
+    if ext == "cshtml" || ext == "razor" { return "razor" }
+    if ext == "go" { return "go" }
+    if ext == "rs" { return "rust" }
+    if ext == "swift" { return "swift" }
+    if ext == "php" { return "php" }
+    if ext == "dart" { return "dart" }
+    if ext == "haml" { return "haml" }
+    if ext == "slim" { return "slim" }
+    if ext == "hs" || ext == "lhs" { return "haskell" }
+    if ext == "ex" || ext == "exs" { return "elixir" }
+    if ext == "erl" || ext == "hrl" { return "erlang" }
+    if ext == "ml" || ext == "mli" { return "ocaml" }
+    if ext == "elm" { return "elm" }
+    if ext == "r" { return "r" }
+    if ext == "jl" { return "julia" }
+    if ext == "nim" { return "nim" }
+    if ext == "zig" { return "zig" }
+    if ext == "v" { return "v" }
+    if ext == "lua" { return "lua" }
+    if ext == "pl" || ext == "pm" { return "perl" }
+    if ext == "raku" { return "raku" }
+    if ext == "sh" || ext == "bash" { return "bash" }
+    if ext == "zsh" { return "zsh" }
+    if ext == "fish" { return "fish" }
+    if ext == "ps1" || ext == "psm1" { return "powershell" }
+    if ext == "bat" || ext == "cmd" { return "batch" }
+    if ext == "awk" { return "awk" }
+    if ext == "html" || ext == "htm" || ext == "xhtml" { return "html" }
+    if ext == "css" { return "css" }
+    if ext == "scss" { return "scss" }
+    if ext == "sass" { return "sass" }
+    if ext == "less" { return "less" }
+    if ext == "styl" { return "stylus" }
+    if ext == "json" || ext == "jsonc" { return "json" }
+    if ext == "json5" { return "json5" }
+    if ext == "xml" || ext == "xsl" || ext == "xslt" || ext == "svg" { return "xml" }
+    if ext == "yaml" || ext == "yml" { return "yaml" }
+    if ext == "toml" { return "toml" }
+    if ext == "ini" || ext == "cfg" || ext == "conf" { return "ini" }
+    if ext == "md" || ext == "mdx" { return "markdown" }
+    if ext == "rst" { return "rst" }
+    if ext == "tex" || ext == "latex" { return "latex" }
+    if ext == "sql" { return "sql" }
+    if ext == "prisma" { return "prisma" }
+    if ext == "dockerfile" { return "dockerfile" }
+    if ext == "tf" || ext == "tfvars" || ext == "hcl" { return "hcl" }
+    if ext == "nix" { return "nix" }
+    if ext == "nginx" { return "nginx" }
+    if ext == "apacheconf" { return "apacheconf" }
+    if ext == "cmake" { return "cmake" }
+    if ext == "makefile" || ext == "mk" { return "makefile" }
+    if ext == "glsl" || ext == "vert" || ext == "frag" { return "glsl" }
+    if ext == "wgsl" { return "wgsl" }
+    if ext == "hlsl" { return "hlsl" }
+    if ext == "vhdl" || ext == "vhd" { return "vhdl" }
+    if ext == "sol" { return "solidity" }
+    if ext == "asm" || ext == "s" { return "asm" }
+    if ext == "hbs" || ext == "handlebars" || ext == "mustache" { return "handlebars" }
+    if ext == "ejs" { return "ejs" }
+    if ext == "jinja" || ext == "jinja2" || ext == "j2" { return "jinja" }
+    if ext == "liquid" { return "liquid" }
+    if ext == "njk" { return "nunjucks" }
+    if ext == "pug" || ext == "jade" { return "pug" }
+    if ext == "twig" { return "twig" }
+    if ext == "graphql" || ext == "gql" { return "graphql" }
+    if ext == "proto" { return "protobuf" }
+    if ext == "coffee" { return "coffeescript" }
+    if ext == "vim" { return "vim" }
+    if ext == "diff" || ext == "patch" { return "diff" }
+    if ext == "wasm" || ext == "wat" { return "wasm" }
+    ""
+}
+
+priv fn render_markdown(
+    cfg: Config,
+    tree: [u8],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> std.bytes.Bytes {
+    let max_bt: u64 = max_backtick_run(tree)
+    let bt_wt: u64 = max_backtick_run(diffs.work_tree)
+    if bt_wt > max_bt { max_bt = bt_wt }
+    let bt_st: u64 = max_backtick_run(diffs.staged)
+    if bt_st > max_bt { max_bt = bt_st }
+    let est: u64 = 4096u64 + tree.len
+    for i in 0u64..files.len {
+        if files[i].skipped { continue }
+        let bt: u64 = max_backtick_run(files[i].content.view_of())
+        if bt > max_bt { max_bt = bt }
+        est += 40u64 + files[i].path.len() + files[i].content.len()
+    }
+    let fence_len: u64 = if max_bt + 1u64 > 3u64 { max_bt + 1u64 } else { 3u64 }
+    let fence_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fence_len)
+    for _ in 0u64..fence_len { fence_b.push_byte('`') }
+    let fence: str = fence_b.to_str() catch { std.Malformed { .. } => "```" }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    if cfg.file_summary {
+        out.push_str(generate_header(cfg))
+        out.push_str("\n\n# File Summary\n\n## Purpose\n")
+        out.push_str(generate_summary_purpose(cfg))
+        out.push_str("\n\n## File Format\n")
+        out.push_str(SUMMARY_FILE_FORMAT)
+        out.push_str("\n5. Multiple file entries, each consisting of:\n  a. A header with the file path (## File: path/to/file)\n  b. The full contents of the file in a code block\n\n## Usage Guidelines\n")
+        out.push_str(generate_summary_usage_guidelines(cfg, instruction))
+        out.push_str("\n\n## Notes\n")
+        out.push_str(generate_summary_notes(cfg))
+        out.push_str("\n\n")
+    }
+    if !cfg.header_text.is_empty() {
+        out.push_str("# User Provided Header\n")
+        out.push_str(cfg.header_text)
+        out.push_str("\n\n")
+    }
+    if cfg.directory_structure {
+        out.push_str("# Directory Structure\n")
+        out.push_str(fence)
+        out.push_byte('\n')
+        out.push_bytes(tree)
+        out.push_byte('\n')
+        out.push_str(fence)
+        out.push_str("\n\n")
+    }
+    if cfg.files_enabled {
+        out.push_str("# Files\n\n")
+        for i in 0u64..files.len {
+            if files[i].skipped { continue }
+            out.push_str("## File: ")
+            out.push_str(files[i].path)
+            out.push_byte('\n')
+            out.push_str(fence)
+            out.push_str(markdown_lang_for_path(files[i].path))
+            out.push_byte('\n')
+            out.push_bytes(files[i].content.view_of())
+            out.push_byte('\n')
+            out.push_str(fence)
+            out.push_str("\n\n")
+        }
+    }
+    out.push_byte('\n')
+    if cfg.git_include_diffs {
+        out.push_str("# Git Diffs\n## Git Diffs Working Tree\n")
+        out.push_str(fence)
+        out.push_str("diff\n")
+        out.push_str(diffs.work_tree)
+        out.push_byte('\n')
+        out.push_str(fence)
+        out.push_str("\n\n## Git Diffs Staged\n")
+        out.push_str(fence)
+        out.push_str("diff\n")
+        out.push_str(diffs.staged)
+        out.push_byte('\n')
+        out.push_str(fence)
+        out.push_str("\n\n")
+    }
+    out.push_byte('\n')
+    if cfg.git_include_logs {
+        out.push_str("# Git Logs\n\n")
+        for c in logs.commits {
+            out.push_str("## Commit: ")
+            out.push_str(c.date)
+            out.push_str("\n**Message:** ")
+            out.push_str(c.message)
+            out.push_str("\n\n**Files:**\n")
+            for fp in c.files {
+                out.push_str("- ")
+                out.push_str(fp)
+                out.push_byte('\n')
+            }
+            out.push_byte('\n')
+        }
+    }
+    out.push_byte('\n')
+    if !instruction.is_empty() {
+        out.push_str("# Instruction\n")
+        out.push_str(instruction)
+        out.push_byte('\n')
+    }
+    trim_and_add_newline(mut out)
+}
+
+// ---------- JSON rendering (exact JSON.stringify(doc, null, 2)) ----------
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let n: u64 = s.len
+    let start: u64 = 0u64
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    for i in 0u64..n {
+        let c: u8 = s[i]
+        if c == '"' || c == '\\' || c < 0x20u8 {
+            if i > start { out.push_bytes(s[start..i]) }
+            if c == '"' { out.push_str("\\\"") }
+            else if c == '\\' { out.push_str("\\\\") }
+            else if c == '\n' { out.push_str("\\n") }
+            else if c == '\r' { out.push_str("\\r") }
+            else if c == '\t' { out.push_str("\\t") }
+            else if c == 0x08u8 { out.push_str("\\b") }
+            else if c == 0x0Cu8 { out.push_str("\\f") }
+            else {
+                out.push_str("\\u00")
+                out.push_byte(hex[(c >> 4u8).to_u64()])
+                out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+            }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        out.push_bytes(s[start..n])
+    }
+    out.push_byte('"')
+}
+
+priv fn render_json(
+    cfg: Config,
+    tree: [u8],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> std.bytes.Bytes {
+    let est: u64 = 4096u64 + tree.len
+    for i in 0u64..files.len {
+        if !files[i].skipped { est += 32u64 + files[i].path.len() + files[i].content.len() }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    out.push_str("{")
+    let need_comma: bool = false
+    if cfg.file_summary {
+        out.push_str("\n  \"fileSummary\": {\n    \"generationHeader\": ")
+        push_json_str(mut out, generate_header(cfg))
+        out.push_str(",\n    \"purpose\": ")
+        push_json_str(mut out, generate_summary_purpose(cfg))
+        out.push_str(",\n    \"fileFormat\": ")
+        push_json_str(mut out, SUMMARY_FILE_FORMAT_JSON)
+        out.push_str(",\n    \"usageGuidelines\": ")
+        push_json_str(mut out, generate_summary_usage_guidelines(cfg, instruction))
+        out.push_str(",\n    \"notes\": ")
+        push_json_str(mut out, generate_summary_notes(cfg))
+        out.push_str("\n  }")
+        need_comma = true
+    }
+    if !cfg.header_text.is_empty() {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\n  \"userProvidedHeader\": ")
+        push_json_str(mut out, cfg.header_text)
+        need_comma = true
+    }
+    if cfg.directory_structure {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\n  \"directoryStructure\": ")
+        push_json_str(mut out, tree)
+        need_comma = true
+    }
+    if cfg.files_enabled {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\n  \"files\": {")
+        let f_first: bool = true
+        for i in 0u64..files.len {
+            if files[i].skipped { continue }
+            if !f_first { out.push_byte(',') }
+            out.push_str("\n    ")
+            push_json_str(mut out, files[i].path)
+            out.push_str(": ")
+            push_json_str(mut out, files[i].content.view_of())
+            f_first = false
+        }
+        if f_first { out.push_byte('}') } else { out.push_str("\n  }") }
+        need_comma = true
+    }
+    if cfg.git_include_diffs {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\n  \"gitDiffs\": {\n    \"workTree\": ")
+        push_json_str(mut out, diffs.work_tree)
+        out.push_str(",\n    \"staged\": ")
+        push_json_str(mut out, diffs.staged)
+        out.push_str("\n  }")
+        need_comma = true
+    }
+    if cfg.git_include_logs {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\n  \"gitLogs\": [")
+        let c_first: bool = true
+        for c in logs.commits {
+            if !c_first { out.push_byte(',') }
+            out.push_str("\n    {\n      \"date\": ")
+            push_json_str(mut out, c.date)
+            out.push_str(",\n      \"message\": ")
+            push_json_str(mut out, c.message)
+            out.push_str(",\n      \"files\": [")
+            let fl_first: bool = true
+            for fp in c.files {
+                if !fl_first { out.push_byte(',') }
+                out.push_str("\n        ")
+                push_json_str(mut out, fp)
+                fl_first = false
+            }
+            if fl_first { out.push_byte(']') } else { out.push_str("\n      ]") }
+            out.push_str("\n    }")
+            c_first = false
+        }
+        if c_first { out.push_byte(']') } else { out.push_str("\n  ]") }
+        need_comma = true
+    }
+    if !instruction.is_empty() {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\n  \"instruction\": ")
+        push_json_str(mut out, instruction)
+        need_comma = true
+    }
+    if need_comma { out.push_str("\n}") } else { out.push_byte('}') }
+    move out
+}
+
+// ---------- Plain rendering (exact plainStyle.js) ----------
+
+priv const PLAIN_SEP: str = "================"
+priv const PLAIN_LONG_SEP: str = "================================================================"
+
+priv fn render_plain(
+    cfg: Config,
+    tree: [u8],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> std.bytes.Bytes {
+    let est: u64 = 4096u64 + tree.len
+    for i in 0u64..files.len {
+        if !files[i].skipped { est += 64u64 + files[i].path.len() + files[i].content.len() }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    if cfg.file_summary {
+        out.push_str(generate_header(cfg))
+        out.push_str("\n\n$PLAIN_LONG_SEP\nFile Summary\n$PLAIN_LONG_SEP\n\nPurpose:\n--------\n")
+        out.push_str(generate_summary_purpose(cfg))
+        out.push_str("\n\nFile Format:\n------------\n")
+        out.push_str(SUMMARY_FILE_FORMAT)
+        out.push_str("\n5. Multiple file entries, each consisting of:\n  a. A separator line (================)\n  b. The file path (File: path/to/file)\n  c. Another separator line\n  d. The full contents of the file\n  e. A blank line\n\nUsage Guidelines:\n-----------------\n")
+        out.push_str(generate_summary_usage_guidelines(cfg, instruction))
+        out.push_str("\n\nNotes:\n------\n")
+        out.push_str(generate_summary_notes(cfg))
+        out.push_str("\n\n")
+    }
+    out.push_byte('\n')
+    if !cfg.header_text.is_empty() {
+        out.push_str("$PLAIN_LONG_SEP\nUser Provided Header\n$PLAIN_LONG_SEP\n")
+        out.push_str(cfg.header_text)
+        out.push_str("\n\n")
+    }
+    if cfg.directory_structure {
+        out.push_str("$PLAIN_LONG_SEP\nDirectory Structure\n$PLAIN_LONG_SEP\n")
+        out.push_bytes(tree)
+        out.push_str("\n\n")
+    }
+    if cfg.files_enabled {
+        out.push_str("$PLAIN_LONG_SEP\nFiles\n$PLAIN_LONG_SEP\n\n")
+        for i in 0u64..files.len {
+            if files[i].skipped { continue }
+            out.push_str("$PLAIN_SEP\nFile: ")
+            out.push_str(files[i].path)
+            out.push_str("\n$PLAIN_SEP\n")
+            out.push_bytes(files[i].content.view_of())
+            out.push_str("\n\n")
+        }
+    }
+    out.push_byte('\n')
+    if cfg.git_include_diffs {
+        out.push_str("$PLAIN_LONG_SEP\nGit Diffs\n$PLAIN_LONG_SEP\n$PLAIN_SEP\n")
+        out.push_str(diffs.work_tree)
+        out.push_str("\n$PLAIN_SEP\n\n$PLAIN_SEP\nGit Diffs Staged\n$PLAIN_SEP\n")
+        out.push_str(diffs.staged)
+        out.push_str("\n\n")
+    }
+    out.push_byte('\n')
+    if cfg.git_include_logs {
+        out.push_str("$PLAIN_LONG_SEP\nGit Logs\n$PLAIN_LONG_SEP\n")
+        for c in logs.commits {
+            out.push_str("$PLAIN_SEP\nDate: ")
+            out.push_str(c.date)
+            out.push_str("\nMessage: ")
+            out.push_str(c.message)
+            out.push_str("\nFiles:\n")
+            for fp in c.files {
+                out.push_str("  - ")
+                out.push_str(fp)
+                out.push_byte('\n')
+            }
+            out.push_str("$PLAIN_SEP\n\n")
+        }
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    if !instruction.is_empty() {
+        out.push_str("$PLAIN_LONG_SEP\nInstruction\n$PLAIN_LONG_SEP\n")
+        out.push_str(instruction)
+        out.push_byte('\n')
+    }
+    out.push_str("\n$PLAIN_LONG_SEP\nEnd of Codebase\n$PLAIN_LONG_SEP\n")
+    trim_and_add_newline(mut out)
+}
+
+/// Renders the final output document for any Repomix style (`xml`, `markdown`, `json`, `plain`)
+/// and `--parsable-style`.
+pub fn render_output_document(
+    cfg: Config,
+    tree: [u8],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> std.bytes.Bytes {
+    match cfg.style {
+        .Xml => {
+            if cfg.parsable_style {
+                render_parsable_xml(cfg, tree, files, diffs, logs, instruction)
+            } else {
+                render_standard_xml(cfg, tree, files, diffs, logs, instruction, false)
+            }
+        }
+        .Markdown => render_markdown(cfg, tree, files, diffs, logs, instruction)
+        .Json => render_json(cfg, tree, files, diffs, logs, instruction)
+        .Plain => render_plain(cfg, tree, files, diffs, logs, instruction)
+    }
+}
+
+/// Fast-path wrapper builder for standard non-parsable XML (matches Repomix `extractOutputWrapper`).
+pub fn build_xml_output_wrapper(
+    cfg: Config,
+    tree: [u8],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> std.bytes.Bytes {
+    render_standard_xml(cfg, tree, files, diffs, logs, instruction, true)
+}
+
+// ---------- Split Output (exact port of outputSplit.js) ----------
+
+pub struct SplitOutputPart {
+    pub index: u64
+    pub file_path: str
+    pub content: std.bytes.Bytes
+}
+
+pub struct SplitError {
+    pub msg: str
+}
+
+/// Builds `base.<index>.<ext>` or `base.<index>` matching Repomix `buildSplitOutputFilePath`.
+pub fn build_split_output_path(base_path: str, part_index: u64) -> str {
+    let b: [u8] = base_path
+    let n: u64 = b.len
+    let dot: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' { break }
+        if b[i] == '.' { dot = i; break }
+    }
+    if dot == n || dot == 0u64 || b[dot - 1u64] == '/' {
+        return "${base_path}.${part_index}"
+    }
+    let prefix: str = base_path[0..dot].clone()
+    let ext: str = base_path[dot..n].clone()
+    "${prefix}.${part_index}${ext}"
+}
+
+priv fn root_entry_of(p: str) -> str {
+    let b: [u8] = p
+    for i in 0u64..b.len {
+        if b[i] == '/' { return p[0..i].clone() }
+    }
+    p.clone()
+}
+
+priv struct SplitGroup {
+    pub key: str
+    pub file_indices: Vec<u64>
+    pub tree_paths: Vec<str>
+}
+
+priv fn render_split_chunk(
+    cfg: Config,
+    part_index: u64,
+    groups: [SplitGroup],
+    all_files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> std.bytes.Bytes {
+    let chunk_paths: Vec<str> = []
+    let chunk_files: Vec<FileRecord> = []
+    for g in groups {
+        for tp in g.tree_paths { chunk_paths.push(tp.clone()) }
+        for idx in g.file_indices {
+            let f: view FileRecord = all_files[idx]
+            let content_copy: Vec<u8> = Vec.with_capacity<u8>(f.content.len())
+            content_copy.push_bytes(f.content.view_of())
+            chunk_files.push(FileRecord {
+                path: f.path.clone()
+                content: move content_copy
+                orig_idx: f.orig_idx
+                git_changes: f.git_changes
+                tokens: f.tokens
+                utf16_chars: f.utf16_chars
+                skipped: f.skipped
+                binary_content: f.binary_content
+                empty_content: f.empty_content
+                suspicious_issues: f.suspicious_issues
+                scan_error: f.scan_error.clone()
+            })
+        }
+    }
+    sort_repomix_paths(mut chunk_paths)
+    let tree: std.bytes.Bytes = render_directory_tree(chunk_paths.view_of())
+    let empty_diffs: GitDiffResult = GitDiffResult { work_tree: "", staged: "" }
+    let empty_logs: GitLogResult = GitLogResult { raw_log: "", commits: [] }
+    if part_index == 1u64 {
+        render_output_document(cfg, tree.view_of(), chunk_files.view_of(), diffs, logs, instruction)
+    } else {
+        // Parts 2+ omit git diffs and git logs (matching Repomix makeChunkConfig)
+        let part_cfg: Config = Config {
+            target_dirs: []
+            output_file_path: cfg.output_file_path.clone()
+            output_path_explicit: cfg.output_path_explicit
+            style: cfg.style
+            file_path_style: cfg.file_path_style
+            parsable_style: cfg.parsable_style
+            header_text: cfg.header_text.clone()
+            instruction_file_path: cfg.instruction_file_path.clone()
+            file_summary: cfg.file_summary
+            directory_structure: cfg.directory_structure
+            files_enabled: cfg.files_enabled
+            remove_comments: cfg.remove_comments
+            remove_empty_lines: cfg.remove_empty_lines
+            truncate_base64: cfg.truncate_base64
+            show_line_numbers: cfg.show_line_numbers
+            copy_to_clipboard: false
+            include_empty_directories: cfg.include_empty_directories
+            include_full_directory_structure: cfg.include_full_directory_structure
+            split_output_bytes: cfg.split_output_bytes
+            top_files_len: cfg.top_files_len
+            token_count_tree_enabled: false
+            token_count_tree_threshold: 0u64
+            token_budget: cfg.token_budget
+            git_sort_by_changes: cfg.git_sort_by_changes
+            git_sort_max_commits: cfg.git_sort_max_commits
+            git_include_diffs: false
+            git_include_logs: false
+            git_include_logs_count: cfg.git_include_logs_count
+            include_patterns: []
+            ignore_custom_patterns: []
+            use_gitignore: cfg.use_gitignore
+            use_dot_ignore: cfg.use_dot_ignore
+            use_default_patterns: cfg.use_default_patterns
+            max_file_size: cfg.max_file_size
+            enable_security_check: cfg.enable_security_check
+            encoding: cfg.encoding.clone()
+            stdout_mode: false
+            stdin_mode: false
+            quiet: cfg.quiet
+            verbose: cfg.verbose
+            show_version: false
+            show_help: false
+            init_mode: false
+            global_mode: false
+            config_path: ""
+            remote_url: ""
+            remote_branch: ""
+        }
+        for p in cfg.include_patterns { part_cfg.include_patterns.push(p.clone()) }
+        for p in cfg.ignore_custom_patterns { part_cfg.ignore_custom_patterns.push(p.clone()) }
+        render_output_document(part_cfg, tree.view_of(), chunk_files.view_of(), empty_diffs, empty_logs, instruction)
+    }
+}
+
+/// Splits output into numbered parts under `cfg.split_output_bytes`, matching Repomix `outputSplit.js`.
+pub fn generate_split_parts(
+    cfg: Config,
+    all_tree_paths: [str],
+    files: [FileRecord],
+    diffs: GitDiffResult,
+    logs: GitLogResult,
+    instruction: str,
+) -> Vec<SplitOutputPart> fails { SplitError } {
+    let max_bytes: u64 = cfg.split_output_bytes
+    // Group by top-level root entry (matching buildOutputSplitGroups)
+    let key_to_idx: Map<str, u64> = Map.new()
+    let groups: Vec<SplitGroup> = []
+    for tp in all_tree_paths {
+        let k: str = root_entry_of(tp)
+        if key_to_idx.get_cloned_str(k) is .Some(gi) {
+            groups[gi].tree_paths.push(tp.clone())
+        } else {
+            let gi: u64 = groups.len()
+            key_to_idx.insert(k.clone(), gi)
+            let tps: Vec<str> = [tp.clone()]
+            groups.push(SplitGroup { key: k, file_indices: [], tree_paths: move tps })
+        }
+    }
+    for i in 0u64..files.len {
+        if files[i].skipped { continue }
+        let k: str = root_entry_of(files[i].path)
+        if key_to_idx.get_cloned_str(k) is .Some(gi) {
+            groups[gi].file_indices.push(i)
+        } else {
+            let gi: u64 = groups.len()
+            key_to_idx.insert(k.clone(), gi)
+            let fis: Vec<u64> = [i]
+            let tps: Vec<str> = [files[i].path.clone()]
+            groups.push(SplitGroup { key: k, file_indices: move fis, tree_paths: move tps })
+        }
+    }
+    groups.sort_by { a, b => cmp_locale(a.key, b.key) }
+
+    // Subdivide oversized single groups down to individual files if needed
+    let queue: Vec<SplitGroup> = []
+    let n_g: u64 = groups.len()
+    // Reverse into stack-like queue (pop from back)
+    let r: u64 = n_g
+    while r > 0u64 {
+        r -= 1u64
+        let g: SplitGroup = groups.pop() catch { std.NotFound { .. } => break }
+        queue.push(move g)
+    }
+
+    let parts: Vec<SplitOutputPart> = []
+    let cur_groups: Vec<SplitGroup> = []
+    let cur_content: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+
+    while queue.len() > 0u64 {
+        let g: SplitGroup = queue.pop() catch { std.NotFound { .. } => break }
+        let part_idx: u64 = parts.len() + 1u64
+        cur_groups.push(move g)
+        let candidate: std.bytes.Bytes = render_split_chunk(cfg, part_idx, cur_groups.view_of(), files, diffs, logs, instruction)
+        if candidate.len() <= max_bytes {
+            cur_content = move candidate
+            continue
+        }
+        // Exceeded limit
+        let popped_g: SplitGroup = cur_groups.pop() catch { std.NotFound { .. } => break }
+        if cur_groups.len() > 0u64 {
+            parts.push(SplitOutputPart {
+                index: part_idx
+                file_path: build_split_output_path(cfg.output_file_path, part_idx)
+                content: move cur_content
+            })
+            cur_groups.clear()
+            cur_content = std.bytes.Bytes.with_capacity(0u64)
+            queue.push(move popped_g)
+            continue
+        }
+        // Single group alone exceeds max_bytes -> subdivide into per-file groups if > 1 entry
+        if popped_g.file_indices.len() > 1u64 {
+            let k: u64 = popped_g.file_indices.len()
+            while k > 0u64 {
+                k -= 1u64
+                let fi: u64 = popped_g.file_indices[k]
+                let fp: str = files[fi].path.clone()
+                let fis: Vec<u64> = [fi]
+                let tps: Vec<str> = [fp.clone()]
+                queue.push(SplitGroup { key: fp, file_indices: move fis, tree_paths: move tps })
+            }
+            continue
+        }
+        let sz: u64 = candidate.len()
+        fail SplitError {
+            msg: "Cannot split output: '${popped_g.key}' exceeds max size on its own. Size $sz bytes > limit $max_bytes bytes."
+        }
+    }
+    if cur_groups.len() > 0u64 {
+        let part_idx: u64 = parts.len() + 1u64
+        parts.push(SplitOutputPart {
+            index: part_idx
+            file_path: build_split_output_path(cfg.output_file_path, part_idx)
+            content: move cur_content
+        })
+    }
+    move parts
+}
+
+// ---------- Token Count Tree Reporter (exact tokenCountTreeReporter.js) ----------
+
+priv struct TokTreeNode {
+    pub name: str
+    pub is_dir: bool
+    pub tokens: u64
+    pub children: Vec<u64>
+}
+
+priv fn render_tok_node(
+    nodes: [TokTreeNode],
+    node_idx: u64,
+    prefix: str,
+    is_root: bool,
+    min_tokens: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let dir_ids: Vec<u64> = []
+    let file_ids: Vec<u64> = []
+    for cid in nodes[node_idx].children {
+        if nodes[cid].tokens < min_tokens { continue }
+        if nodes[cid].is_dir { dir_ids.push(cid) } else { file_ids.push(cid) }
+    }
+    // Sort files and dirs alphabetically by name (matching tokenCountTreeReporter.js)
+    file_ids.sort_by { a, b => cmp_locale(nodes[a].name, nodes[b].name) }
+    dir_ids.sort_by { a, b => cmp_locale(nodes[a].name, nodes[b].name) }
+
+    // Files first, then directories (exact Repomix tokenCountTreeReporter order!)
+    let nf: u64 = file_ids.len()
+    let nd: u64 = dir_ids.len()
+    for i in 0u64..nf {
+        let cid: u64 = file_ids[i]
+        let is_last: bool = (i + 1u64 == nf) && (nd == 0u64)
+        let conn: str = if is_last { "└── " } else { "├── " }
+        if !is_root { out.push_str(prefix) }
+        out.push_str(conn)
+        out.push_str(nodes[cid].name)
+        out.push_str(" (")
+        out.push_str(fmt_commas_u64(nodes[cid].tokens))
+        out.push_str(" tokens)\n")
+    }
+    for i in 0u64..nd {
+        let cid: u64 = dir_ids[i]
+        let is_last: bool = (i + 1u64 == nd)
+        let conn: str = if is_last { "└── " } else { "├── " }
+        if !is_root { out.push_str(prefix) }
+        out.push_str(conn)
+        out.push_str(nodes[cid].name)
+        out.push_str("/ (")
+        out.push_str(fmt_commas_u64(nodes[cid].tokens))
+        out.push_str(" tokens)\n")
+        let next_pref: str = if is_root {
+            if is_last { "    " } else { "│   " }
+        } else {
+            if is_last { "${prefix}    " } else { "${prefix}│   " }
+        }
+        render_tok_node(nodes, cid, next_pref, false, min_tokens, mut out)
+    }
+    if is_root && nf == 0u64 && nd == 0u64 {
+        if min_tokens > 0u64 {
+            out.push_str("No files or directories found with $min_tokens+ tokens.\n")
+        } else {
+            out.push_str("No files found.\n")
+        }
+    }
+}
+
+pub fn fmt_commas_u64(n: u64) -> str {
+    let s: str = "$n"
+    let len: u64 = s.len()
+    if len <= 3u64 { return s }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + len / 3u64)
+    let rem: u64 = len % 3u64
+    let i: u64 = 0u64
+    if rem > 0u64 {
+        out.push_str(s[0..rem])
+        i = rem
+    }
+    while i < len {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(s[i..(i + 3u64)])
+        i += 3u64
+    }
+    out.to_str() catch { std.Malformed { .. } => s }
+}
+
+pub fn format_token_count_tree(files: [FileRecord], min_tokens: u64) -> str {
+    let nodes: Vec<TokTreeNode> = []
+    nodes.push(TokTreeNode { name: "", is_dir: true, tokens: 0u64, children: [] })
+    for i in 0u64..files.len {
+        if files[i].skipped { continue }
+        let p: str = files[i].path
+        let toks: u64 = files[i].tokens
+        let pb: [u8] = p
+        let cur: u64 = 0u64
+        nodes[0].tokens += toks
+        let s0: u64 = 0u64
+        while s0 <= pb.len {
+            let e0: u64 = s0
+            while e0 < pb.len && pb[e0] != '/' { e0 += 1u64 }
+            let seg: str = p[s0..e0].clone()
+            let is_dir: bool = e0 < pb.len
+            // Find existing child
+            let found: Option<u64> = .None
+            for cid in nodes[cur].children {
+                if nodes[cid].is_dir == is_dir && nodes[cid].name == seg {
+                    found = .Some(cid)
+                    break
+                }
+            }
+            let next_id: u64 = match found {
+                .Some(id) => {
+                    nodes[id].tokens += toks
+                    id
+                }
+                .None => {
+                    let id: u64 = nodes.len()
+                    nodes.push(TokTreeNode { name: seg, is_dir, tokens: toks, children: [] })
+                    nodes[cur].children.push(id)
+                    id
+                }
+            }
+            cur = next_id
+            if e0 == pb.len { break }
+            s0 = e0 + 1u64
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("Token Count Tree:\n--------------------\n")
+    if min_tokens > 0u64 {
+        out.push_str("Showing entries with $min_tokens+ tokens:\n")
+    }
+    render_tok_node(nodes.view_of(), 0u64, "", true, min_tokens, mut out)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

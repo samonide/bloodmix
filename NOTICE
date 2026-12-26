@@ -1,0 +1,88 @@
+bloodmix — port of Repomix 1.19.0 to Blood
+
+Implementation Note:
+Most of bloodmix is written in Blood (`src/`), with a small C23 helper file
+(`c_src/bloodmix_native.c`) that embeds the compressed BPE vocabulary and legacy
+encoding tables via `#embed` and performs crash-safe atomic output file writes.
+
+Third-Party Notices:
+
+1. Repomix 1.19.0 (MIT License)
+   Copyright 2024 Kazuki Yamada
+   https://github.com/yamadashy/repomix
+   Output format, default ignore list, binary check behavior, CLI contract, and sorting
+   semantics are ported from Repomix 1.19.0.
+
+2. pulse (MIT License) — vendored in third_party/pulse/
+   Copyright (c) 2026 pulse contributors
+   https://github.com/shinokamix/pulse
+   Pure-Blood BPE tokenizer used for o200k_base, cl100k_base, p50k_base, p50k_edit,
+   and r50k_base token counting.
+   See third_party/pulse/LICENSE.
+
+3. Blood pkg/walk (MIT License) — vendored in third_party/walk/
+   Copyright (c) 2026 Anomaly
+   https://github.com/anomalyco/blood
+   Shared directory walk, glob, and ignore matcher library.
+   See third_party/walk/LICENSE.
+
+4. binary-extensions (MIT License)
+   Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)
+   Extension list used for binary path detection matching Repomix's is-binary-path dependency.
+
+5. isbinaryfile (MIT License)
+   Copyright (c) 2019 Garen J. Torikian
+   512-byte content heuristic used for non-UTF-8 binary file detection.
+
+6. gpt-tokenizer (MIT License)
+   Copyright (c) 2023-2024 Bazyli Brzoska
+   Source of embedded BPE vocabularies (o200k_base, cl100k_base, p50k_base, p50k_edit,
+   r50k_base) converted from Repomix's installed gpt-tokenizer package.
+
+7. secretlint / @secretlint/secretlint-rule-preset-recommend (MIT License)
+   Copyright (c) 2020 azu
+   https://github.com/secretlint/secretlint
+   All 27 secret detection rules, allowlists, and comment filter semantics ported from
+   @secretlint/secretlint-rule-preset-recommend 13.1.0.
+
+8. iconv-lite (MIT License)
+   Copyright (c) 2011 Alexander Shtuchkin
+   Source of embedded SBCS and DBCS character mapping tables (CP932/Shift_JIS, EUC-JP,
+   GB18030/GBK/CP936, CP949/EUC-KR, Big5, and all single-byte encodings supported by
+   iconv-lite) and UTF-7/16/32/BOM-stripping decode behavior.
+
+9. jschardet 4.1.0 (0BSD License)
+   Copyright (c) 2026 Dan Blanchard (Python source)
+   Copyright (c) 2026 António Afonso (JavaScript port)
+   Ported encoding detection pipeline, sparse bigram language models, IDF weights,
+   confusion pair maps, single-byte decode/category tables, and alias map.
+
+10. ignore 7.0.18 (MIT License)
+    Copyright (c) 2013 Kael Zhang <i@kael.me>, contributors
+    https://github.com/kaelzhang/node-ignore
+    Exact gitignore pattern translation and path-hierarchy matching ported in src/git_ignore.blood.
+
+11. globby 16.2.4 (MIT License)
+    Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)
+    https://github.com/sindresorhus/globby
+    Ignore-file reading, rebasing, pruning, and directory-to-glob expansion ported in src/globby.blood.
+
+12. fast-glob 3.3.3 (MIT License)
+    Copyright (c) Denis Malinochkin
+    https://github.com/mrmlnc/fast-glob
+    Pattern escaping, dynamic detection, brace expansion, and entry/depth filter rules ported in src/globby.blood.
+
+13. picomatch 2.3.2 & micromatch 4.0.8 & braces 3.0.3 (MIT License)
+    Copyright (c) 2017-present, Jon Schlinkert (picomatch)
+    Copyright (c) 2014-present, Jon Schlinkert (micromatch, braces)
+    https://github.com/micromatch/picomatch
+    Glob parser, regex generation, and brace expansion ported in src/picomatch.blood.
+
+14. @repomix/strip-comments 2.6.0 (MIT License)
+    Copyright (c) 2014-present, Jon Schlinkert
+    Copyright (c) 2024-present, Repomix contributors
+    Comment-stripping parser, language rules, and compiler semantics ported for
+    exact `--remove-comments` parity with Repomix 1.19.0.
+
+Note: superintelligenceco/bpe (MIT) was also evaluated alongside shinokamix/pulse;
+pulse was selected for its multi-core BPE throughput and zero-alloc API.

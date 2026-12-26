@@ -1,0 +1,400 @@
+/// Repomix 1.19.0 default ignore list, `.git/info/exclude`, custom `--ignore`, and `--include`
+/// glob matching via `walk.glob_at_bytes`.
+namespace bloodmix
+
+@derive(Copy)
+priv enum PatKind {
+    RootDir
+    RootExact
+    RootGlob
+    RootTwoDir
+    AnyDir
+    AnyExact
+    AnyGlob
+    FullGlob
+}
+
+pub struct IgnoreRule {
+    pub kind: PatKind
+    pub pat: str
+    pub pat2: str = ""
+}
+
+pub struct RepomixIgnore {
+    pub rules: Vec<IgnoreRule>
+    pub root_dirs: Set<str>
+    pub root_exacts: Set<str>
+    pub any_dirs: Set<str>
+    pub any_exacts: Set<str>
+    pub negated_custom: Vec<str>
+    pub output_rel: str
+    pub is_worktree: bool
+}
+
+/// Exact `defaultIgnoreList` from Repomix 1.19.0 (`lib/config/defaultIgnore.js`).
+/// When `use_default_patterns` is `false`, only `.git` and `output_rel` are excluded.
+pub fn RepomixIgnore.new_with_opts(output_rel: str, is_worktree: bool, use_default_patterns: bool) -> RepomixIgnore {
+    let rules: Vec<IgnoreRule> = []
+    let root_dirs: Set<str> = Set.new()
+    let root_exacts: Set<str> = Set.new()
+    let any_dirs: Set<str> = Set.new()
+    let any_exacts: Set<str> = Set.new()
+    let negated_custom: Vec<str> = []
+
+    if use_default_patterns {
+        if !is_worktree {
+            root_dirs.insert(".git")
+        } else {
+            root_exacts.insert(".git")
+        }
+        root_dirs.insert(".hg")
+        root_dirs.insert(".svn")
+        root_dirs.insert("vendor")
+        root_dirs.insert("target")
+        root_dirs.insert("logs")
+        root_dirs.insert("pids")
+        root_dirs.insert("lib-cov")
+        root_dirs.insert("coverage")
+        root_dirs.insert(".nyc_output")
+        root_dirs.insert(".grunt")
+        root_dirs.insert("typings")
+        root_dirs.insert(".next")
+        root_dirs.insert(".nuxt")
+        root_dirs.insert(".serverless")
+        root_dirs.insert(".fusebox")
+        root_dirs.insert(".dynamodb")
+        root_dirs.insert("dist")
+        root_dirs.insert(".idea")
+        root_dirs.insert(".vscode")
+        root_dirs.insert("build")
+        root_dirs.insert("out")
+        root_dirs.insert("tmp")
+        root_dirs.insert("temp")
+
+        rules.push(IgnoreRule { kind: .RootTwoDir, pat: "build", pat2: "Release" })
+        rules.push(IgnoreRule { kind: .RootTwoDir, pat: ".vuepress", pat2: "dist" })
+
+        root_exacts.insert(".hgignore")
+        root_exacts.insert(".lock-wscript")
+        root_exacts.insert(".eslintcache")
+        root_exacts.insert(".node_repl_history")
+        root_exacts.insert(".env")
+
+        rules.push(IgnoreRule { kind: .RootGlob, pat: "*.pid" })
+        rules.push(IgnoreRule { kind: .RootGlob, pat: "*.seed" })
+        rules.push(IgnoreRule { kind: .RootGlob, pat: "*.pid.lock" })
+        rules.push(IgnoreRule { kind: .RootGlob, pat: "*.cache" })
+        rules.push(IgnoreRule { kind: .RootGlob, pat: "*.tgz" })
+
+        any_dirs.insert("node_modules")
+        any_dirs.insert("bower_components")
+        any_dirs.insert("jspm_packages")
+        any_dirs.insert(".bundle")
+        any_dirs.insert(".gradle")
+        any_dirs.insert(".npm")
+        any_dirs.insert(".yarn")
+        any_dirs.insert("__pycache__")
+        any_dirs.insert("venv")
+        any_dirs.insert(".venv")
+        any_dirs.insert(".pytest_cache")
+        any_dirs.insert(".mypy_cache")
+        any_dirs.insert(".ipynb_checkpoints")
+        any_dirs.insert("target")
+
+        any_exacts.insert(".yarn-integrity")
+        any_exacts.insert(".DS_Store")
+        any_exacts.insert("Thumbs.db")
+        any_exacts.insert("package-lock.json")
+        any_exacts.insert("yarn-error.log")
+        any_exacts.insert("yarn.lock")
+        any_exacts.insert("pnpm-lock.yaml")
+        any_exacts.insert("bun.lockb")
+        any_exacts.insert("bun.lock")
+        any_exacts.insert("Pipfile.lock")
+        any_exacts.insert("poetry.lock")
+        any_exacts.insert("uv.lock")
+        any_exacts.insert("Cargo.lock")
+        any_exacts.insert("Cargo.toml.orig")
+        any_exacts.insert("composer.lock")
+        any_exacts.insert("Gemfile.lock")
+        any_exacts.insert("go.sum")
+        any_exacts.insert("mix.lock")
+        any_exacts.insert("stack.yaml.lock")
+        any_exacts.insert("cabal.project.freeze")
+
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "*.log" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "npm-debug.log*" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "yarn-debug.log*" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "yarn-error.log*" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "*.swp" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "*.swo" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "*.swn" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "*.bak" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "repomix-output.*" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "repopack-output.*" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "*.py[cod]" })
+        rules.push(IgnoreRule { kind: .AnyGlob, pat: "*.rs.bk" })
+    }
+
+    RepomixIgnore {
+        rules
+        root_dirs
+        root_exacts
+        any_dirs
+        any_exacts
+        negated_custom
+        output_rel: output_rel.clone()
+        is_worktree
+    }
+}
+
+pub fn RepomixIgnore.new(output_rel: str, is_worktree: bool) -> RepomixIgnore {
+    RepomixIgnore.new_with_opts(output_rel, is_worktree, true)
+}
+
+priv fn has_glob_meta(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c == '*' || c == '?' || c == '[' || c == '{' || c == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds a user `--ignore` / `ignore.customPatterns` pattern matching Repomix's `expandIgnorePattern`.
+pub fn RepomixIgnore.add_custom_pattern(mut ig: RepomixIgnore, raw_pat: str) {
+    let p: str = raw_pat.trim()
+    if p.is_empty() { return }
+    if p.starts_with("!") {
+        let neg: str = p[1..p.len()].trim()
+        if !neg.is_empty() {
+            ig.negated_custom.push(neg)
+        }
+        return
+    }
+    let pat: str = p
+    if pat.ends_with("/") && !pat.ends_with("**/") {
+        pat = pat[0..(pat.len() - 1u64)].clone()
+    }
+    // Strip trailing `/**` to also ignore directory itself
+    let dir_pat: str = if pat.ends_with("/**") && pat.len() > 3u64 {
+        pat[0..(pat.len() - 3u64)].clone()
+    } else {
+        ""
+    }
+    if !dir_pat.is_empty() {
+        if !dir_pat.contains("/") && !has_glob_meta(dir_pat) {
+            ig.root_dirs.insert(dir_pat)
+            return
+        }
+        ig.rules.push(IgnoreRule { kind: .FullGlob, pat: dir_pat })
+        ig.rules.push(IgnoreRule { kind: .FullGlob, pat })
+        return
+    }
+    if pat.starts_with("**/") && !pat[3..pat.len()].contains("/") {
+        let leaf: str = pat[3..pat.len()].clone()
+        if !has_glob_meta(leaf) {
+            ig.any_exacts.insert(leaf)
+        } else {
+            ig.rules.push(IgnoreRule { kind: .AnyGlob, pat: leaf })
+        }
+        return
+    }
+    if !pat.contains("/") {
+        // Repomix custom ignore without `/`: matches at root AND as dir (globby ignore semantics)
+        if !has_glob_meta(pat) {
+            ig.root_exacts.insert(pat.clone())
+            ig.root_dirs.insert(pat)
+        } else {
+            ig.rules.push(IgnoreRule { kind: .RootGlob, pat })
+        }
+        return
+    }
+    ig.rules.push(IgnoreRule { kind: .FullGlob, pat })
+}
+
+pub fn RepomixIgnore.add_git_exclude_line(mut ig: RepomixIgnore, raw_line: str) {
+    let line: str = raw_line.trim()
+    if line.is_empty() || line.starts_with("#") || line.starts_with("!") {
+        return
+    }
+    let pat: str = if line.starts_with("/") {
+        line[1..line.len()].clone()
+    } else {
+        let trimmed: str = if line.ends_with("/") { line[0..(line.len() - 1u64)].clone() } else { line.clone() }
+        if trimmed.contains("/") {
+            line.clone()
+        } else {
+            "**/$line"
+        }
+    }
+    if pat.ends_with("/") && !pat.ends_with("**/") {
+        pat = pat[0..(pat.len() - 1u64)].clone()
+    }
+    let base: str = basename_of(pat)
+    if base == ".gitignore" || base == ".ignore" || base == ".repomixignore" {
+        return
+    }
+    if pat.starts_with("**/") && !pat[3..pat.len()].contains("/") {
+        let leaf: str = pat[3..pat.len()].clone()
+        if !has_glob_meta(leaf) {
+            ig.any_exacts.insert(leaf)
+        } else {
+            ig.rules.push(IgnoreRule { kind: .AnyGlob, pat: leaf })
+        }
+        return
+    }
+    if !pat.contains("/") && !has_glob_meta(pat) {
+        ig.root_exacts.insert(pat)
+        return
+    }
+    if !pat.contains("/") {
+        ig.rules.push(IgnoreRule { kind: .RootGlob, pat })
+        return
+    }
+    ig.rules.push(IgnoreRule { kind: .FullGlob, pat })
+}
+
+pub fn basename_of(p: str) -> str {
+    let b: [u8] = p
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            return p[(i + 1u64)..b.len].clone()
+        }
+    }
+    p.clone()
+}
+
+/// Checks if a path matches a glob pattern (handling leading `**/` and brace expansion `{a,b}`).
+pub fn match_repomix_glob(pattern: str, rel: str) -> bool {
+    let pat: str = pattern.trim()
+    if pat.is_empty() { return false }
+    // Handle single-level brace expansion `{a,b,c}` (common in `--include "*.{ts,tsx}"`)
+    let pb: [u8] = pat
+    let lbrace: u64 = pb.len
+    let rbrace: u64 = pb.len
+    for i in 0u64..pb.len {
+        if pb[i] == '{' && lbrace == pb.len { lbrace = i }
+        else if pb[i] == '}' && lbrace < pb.len { rbrace = i; break }
+    }
+    if lbrace < rbrace && rbrace < pb.len {
+        let pre: str = pat[0..lbrace].clone()
+        let suf: str = pat[(rbrace + 1u64)..pb.len].clone()
+        let inner: str = pat[(lbrace + 1u64)..rbrace].clone()
+        let ib: [u8] = inner
+        let s0: u64 = 0u64
+        for k in 0u64..(ib.len + 1u64) {
+            if k == ib.len || ib[k] == ',' {
+                let alt: str = "${pre}${inner[s0..k]}${suf}"
+                if match_repomix_glob(alt, rel) {
+                    return true
+                }
+                s0 = k + 1u64
+            }
+        }
+        return false
+    }
+    if pat.ends_with("/") {
+        let prefix: str = pat[0..(pat.len() - 1u64)].clone()
+        if rel == prefix || rel.starts_with("$prefix/") {
+            return true
+        }
+    }
+    if walk.glob_at_bytes(pat, rel, walk.CaseMode.Sensitive) {
+        return true
+    }
+    // In globby/fast-glob, `dir` or `a/b` matches `a/b/**` when matching a directory pattern
+    if !has_glob_meta(pat) && rel.starts_with("$pat/") {
+        return true
+    }
+    false
+}
+
+/// Checks if `rel` matches ANY include pattern (empty include list matches everything).
+pub fn matches_any_include(include_patterns: [str], rel: str) -> bool {
+    if include_patterns.len == 0u64 {
+        return true
+    }
+    for pat in include_patterns {
+        if match_repomix_glob(pat, rel) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RepomixIgnore.is_ignored(ig: RepomixIgnore, rel: str, leaf: str, is_root: bool, is_dir: bool) -> bool {
+    if !ig.output_rel.is_empty() && rel == ig.output_rel {
+        return true
+    }
+    // Check negated custom patterns (cannot unignore output_rel)
+    if !is_dir && ig.negated_custom.len() > 0u64 {
+        for neg in ig.negated_custom {
+            if match_repomix_glob(neg, rel) {
+                return false
+            }
+        }
+    }
+    if is_dir {
+        if is_root && ig.root_dirs.contains(leaf) { return true }
+        if ig.any_dirs.contains(leaf) { return true }
+        if is_root && ig.root_exacts.contains(leaf) { return true }
+        if ig.any_exacts.contains(leaf) { return true }
+    } else {
+        if is_root && ig.root_exacts.contains(leaf) { return true }
+        if ig.any_exacts.contains(leaf) { return true }
+    }
+
+    let rel_b: [u8] = rel
+    let leaf_b: [u8] = leaf
+    let n: u64 = ig.rules.len()
+    for i in 0u64..n {
+        let r_opt: Option<view IgnoreRule> = ig.rules.get_view(i)
+        let .Some(r) = r_opt else { continue }
+        match r.kind {
+            .RootDir => {
+                if is_dir && is_root && leaf == r.pat { return true }
+            }
+            .RootExact => {
+                if is_root && leaf == r.pat { return true }
+            }
+            .RootGlob => {
+                if is_root && walk.glob_at_bytes(r.pat, leaf_b, walk.CaseMode.Sensitive) { return true }
+            }
+            .RootTwoDir => {
+                if is_dir && !is_root {
+                    let p1_len: u64 = r.pat.len()
+                    let p2_len: u64 = r.pat2.len()
+                    if rel.len() == p1_len + 1u64 + p2_len
+                        && rel.starts_with(r.pat)
+                        && rel.byte(p1_len) == '/'
+                        && rel.ends_with(r.pat2)
+                    {
+                        return true
+                    }
+                }
+            }
+            .AnyDir => {
+                if is_dir && leaf == r.pat { return true }
+            }
+            .AnyExact => {
+                if leaf == r.pat { return true }
+            }
+            .AnyGlob => {
+                if walk.glob_at_bytes(r.pat, leaf_b, walk.CaseMode.Sensitive) { return true }
+            }
+            .FullGlob => {
+                if walk.glob_at_bytes(r.pat, rel_b, walk.CaseMode.Sensitive) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_ignore_control_file(leaf: str) -> bool {
+    leaf == ".gitignore" || leaf == ".ignore" || leaf == ".repomixignore"
+}

@@ -1,0 +1,1965 @@
+/// Directory discovery matching Repomix 1.19.0's `searchFiles` + `globby 16.2.4` +
+/// `fast-glob 3.3.3` + `ignore 7.0.18` pipeline.
+namespace bloodmix
+
+pub struct DiscoverOptions {
+    pub output_rel: str
+    pub use_gitignore: bool
+    pub use_dot_ignore: bool
+    pub use_default_patterns: bool
+    pub include_patterns: Vec<str>
+    pub ignore_custom_patterns: Vec<str>
+    pub include_empty_directories: bool
+}
+
+pub struct DiscoverResult {
+    /// Included file paths (relative to `root_dir`, POSIX `/`).
+    pub files: Vec<str>
+    /// All non-ignored files in the repo (populated when `include_patterns` is non-empty for `--include-full-directory-structure`).
+    pub all_repo_files: Vec<str>
+    /// Empty non-ignored directory paths (relative to `root_dir`, POSIX `/`).
+    pub empty_dirs: Vec<str>
+    /// All non-ignored directory paths (for `--include-full-directory-structure`).
+    pub all_dirs: Vec<str>
+}
+
+priv fn is_git_worktree_ref(root_dir: str) -> bool needs { std.sys.Fs } {
+    let git_path: str = std.path.join(root_dir, ".git")
+    let st: std.sys.Stat = std.sys.Fs.stat(git_path) catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is std.sys.FileKind.File) {
+        return false
+    }
+    let text: str = std.sys.Fs.read_text(git_path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    text.starts_with("gitdir:")
+}
+
+priv fn join_rel(dir_rel: str, name: str) -> str {
+    if dir_rel.is_empty() {
+        name.clone()
+    } else {
+        "${dir_rel}/${name}"
+    }
+}
+
+priv fn fg_is_affect_depth(pattern: str) -> bool {
+    if pattern.ends_with("/**") {
+        return true
+    }
+    let bn: str = basename_of(pattern)
+    !fg_is_dynamic_pattern(bn)
+}
+
+priv fn fg_add_to_set_and_depth(mut entry_set: FgPatternSet, mut depth_set: FgPatternSet, pat: str, dot: bool) fails { RxLimitError } {
+    entry_set.add_processed(pat, dot)?
+    if !pat.contains("{") {
+        let p: str = if pat.contains("//") { fs_remove_duplicate_slashes(pat) } else { pat }
+        if !p.is_empty() && fg_is_affect_depth(p) {
+            depth_set.add_processed(p, dot)?
+        }
+        return
+    }
+    let expanded: Vec<str> = expand_brace_expansion(pat)?
+    for ep in expanded {
+        let p: str = if ep.contains("//") { fs_remove_duplicate_slashes(ep) } else { ep }
+        if !p.is_empty() && fg_is_affect_depth(p) {
+            depth_set.add_processed(p, dot)?
+        }
+    }
+}
+
+/// Computes `output_rel` if `output_path` resolves inside `root_dir`, else `""`.
+pub fn compute_output_rel(root_dir: str, output_path: str) -> str {
+    if output_path == "-" || output_path.is_empty() {
+        return ""
+    }
+    let norm_root: str = std.path.normalize(root_dir)
+    let norm_out: str = std.path.normalize(output_path)
+    if norm_root.ends_with("/") && norm_root.len() > 1u64 {
+        norm_root = norm_root[0..(norm_root.len() - 1u64)].clone()
+    }
+    let prefix: str = if norm_root == "/" { "/" } else { "${norm_root}/" }
+    if norm_out.starts_with(prefix) {
+        norm_out[prefix.len()..norm_out.len()].clone()
+    } else {
+        ""
+    }
+}
+
+priv struct IgnoreContext {
+    pub adjusted_ignore: Vec<str>
+    pub deferred_ignore: Vec<str>
+    pub ignore_file_names: Vec<str>
+}
+
+priv fn prepare_ignore_context(root_dir: str, opts: view DiscoverOptions) -> IgnoreContext needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let raw_ignore: Vec<str> = []
+    if opts.use_default_patterns {
+        for p in repomix_default_ignore_list() {
+            if !seen.contains(p) {
+                seen.insert(p.clone())
+                raw_ignore.push(p.clone())
+            }
+        }
+    }
+    if !opts.output_rel.is_empty() && !seen.contains(opts.output_rel) {
+        seen.insert(opts.output_rel.clone())
+        raw_ignore.push(opts.output_rel.clone())
+    }
+    for p in opts.ignore_custom_patterns {
+        if fs_is_negated_ignore_pattern(p) {
+            continue
+        }
+        if !seen.contains(p) {
+            seen.insert(p.clone())
+            raw_ignore.push(p.clone())
+        }
+    }
+    if opts.use_gitignore {
+        let exclude_path: str = std.path.join(std.path.join(std.path.join(root_dir, ".git"), "info"), "exclude")
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(exclude_path)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if text_opt is .Some(text) {
+            for raw_line in text.split("\n") {
+                let t: str = raw_line.trim()
+                if t.is_empty() || t.starts_with("#") || t.starts_with("!") { continue }
+                let gp: str = fs_git_exclude_pattern_to_glob(t)
+                if !seen.contains(gp) {
+                    seen.insert(gp.clone())
+                    raw_ignore.push(gp)
+                }
+            }
+        }
+    }
+    let deferred_ignore: Vec<str> = []
+    let globby_ignore: Vec<str> = []
+    for p in raw_ignore {
+        if fs_is_ignore_control_file_pattern(p) {
+            deferred_ignore.push(p.clone())
+        } else {
+            globby_ignore.push(p.clone())
+        }
+    }
+
+    let adjusted_ignore: Vec<str> = []
+    for p in globby_ignore {
+        for exp in fs_expand_ignore_pattern(p) {
+            adjusted_ignore.push(exp.clone())
+        }
+    }
+
+    if is_git_worktree_ref(root_dir) {
+        let found: i64 = -1i64
+        for i in 0u64..adjusted_ignore.len() {
+            if adjusted_ignore[i] == ".git/**" {
+                found = i.to_i64()
+                break
+            }
+        }
+        if found >= 0i64 {
+            adjusted_ignore[found.to_u64()] = ".git"
+        }
+    }
+
+    let ignore_file_names: Vec<str> = []
+    if opts.use_dot_ignore {
+        ignore_file_names.push(".ignore")
+    }
+    ignore_file_names.push(".repomixignore")
+    if opts.use_gitignore {
+        ignore_file_names.push(".gitignore")
+    }
+
+    IgnoreContext { adjusted_ignore, deferred_ignore, ignore_file_names }
+}
+
+priv struct LoadedIgnoreFile {
+    pub rel_dir: str
+    pub name: str
+    pub lines: Vec<str>
+}
+
+priv fn read_ignore_file_lines_fs(abs_path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read(abs_path) catch { std.sys.IoError { .. } => return .None }
+    let text: str = std.text.from_utf8_lossy(raw.view_of())
+    .Some(gl_read_ignore_file_lines(text))
+}
+
+priv struct IgnoreSearchFrame {
+    pub abs_dir: str
+    pub rel_dir: str
+    pub depth: u64
+}
+
+priv struct IncludeTaskBase {
+    pub raw_base: str
+    pub norm_base: str
+    pub is_static: bool
+}
+
+priv fn fg_raw_base_dir(pattern: str) -> str {
+    let b: [u8] = pattern
+    let s0: u64 = 0u64
+    let segs: Vec<str> = []
+    for i in 0u64..(b.len + 1u64) {
+        if i == b.len || b[i] == '/' {
+            if i > s0 {
+                let seg: str = pattern[s0..i]
+                if fg_is_dynamic_pattern(seg) {
+                    break
+                } else {
+                    segs.push(seg.clone())
+                }
+            } else if i == 0u64 {
+                segs.push("")
+            }
+            s0 = i + 1u64
+        }
+    }
+    if segs.len() == 0u64 { return "" }
+    if !fg_is_dynamic_pattern(pattern) && !pattern.ends_with("/") {
+        let _ = segs.pop() catch { std.NotFound { .. } => "" }
+    }
+    if segs.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pattern.len())
+    for k in 0u64..segs.len() {
+        if k > 0u64 { out.push_byte('/') }
+        out.push_str(segs[k])
+    }
+    if !fg_is_dynamic_pattern(pattern) && pattern.ends_with("/") {
+        out.push_byte('/')
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn fg_remove_leading_dot_segment(p: str) -> str {
+    if p.starts_with("./") { p[2..p.len()].clone() } else { p.clone() }
+}
+
+/// Returns an error message if `pattern` (after brace expansion) is an absolute path
+/// (e.g. `/etc/hostname`, `/src/**`, `{/etc,src}/**`) or traverses above the project root
+/// via `..` segments (e.g. `../**`, `./../out/**`, `src/../../out/*`, `**/../out/**`),
+/// while allowing relative patterns that stay inside the project (e.g. `lib/../lib/**`).
+pub fn include_pattern_scope_error(pattern: str) -> Option<str> fails { RxLimitError } {
+    for ep in expand_brace_expansion(pattern)? {
+        let clean: str = fs_remove_duplicate_slashes(ep)
+        if clean.starts_with("/") {
+            return .Some("include pattern cannot be an absolute path (use a path relative to the project directory, e.g. without a leading '/'): ${pattern}")
+        }
+        let b: [u8] = clean
+        let n: u64 = b.len
+        let s0: u64 = 0u64
+        let min_depth: u64 = 0u64
+        for i in 0u64..(n + 1u64) {
+            if i == n || b[i] == '/' {
+                if i > s0 {
+                    let seg: str = clean[s0..i]
+                    if seg == "." || seg == "**" {
+                        // `.` stays at current depth; `**` may match 0 directories.
+                    } else if seg == ".." {
+                        if min_depth == 0u64 {
+                            return .Some("include pattern cannot leave the project directory: ${pattern}")
+                        }
+                        min_depth -= 1u64
+                    } else {
+                        min_depth += 1u64
+                    }
+                }
+                s0 = i + 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `pattern` (after brace expansion) is absolute or traverses above the project root.
+pub fn include_pattern_escapes_root(pattern: str) -> bool fails { RxLimitError } {
+    include_pattern_scope_error(pattern)? is .Some(_)
+}
+
+priv fn fg_static_base_dir(pattern: str) -> str {
+    let b: [u8] = pattern
+    let s0: u64 = 0u64
+    let segs: Vec<str> = []
+    for i in 0u64..(b.len + 1u64) {
+        if i == b.len || b[i] == '/' {
+            if i > s0 {
+                let seg: str = pattern[s0..i]
+                if seg == "." {
+                    // skip
+                } else if fg_is_dynamic_pattern(seg) {
+                    break
+                } else {
+                    segs.push(seg.clone())
+                }
+            } else if i == 0u64 {
+                segs.push("")
+            }
+            s0 = i + 1u64
+        }
+    }
+    if segs.len() == 0u64 { return "" }
+    // If pattern had no dynamic segment at all and didn't end in '/', drop the final filename
+    if !fg_is_dynamic_pattern(pattern) && !pattern.ends_with("/") {
+        let _ = segs.pop() catch { std.NotFound { .. } => "" }
+    }
+    if segs.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pattern.len())
+    for k in 0u64..segs.len() {
+        if k > 0u64 { out.push_byte('/') }
+        out.push_str(segs[k])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_include_base_prefix(rel: str, include_bases: [str]) -> bool {
+    for ib in include_bases {
+        if ib.is_empty() { continue }
+        if rel == ib || ib.starts_with("${rel}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv struct CachedDir {
+    pub entries: Vec<std.sys.DirEntry>
+    /// Child dir index in `cached_dirs` corresponding to each entry (or `0u64` if not a descended dir).
+    pub child_idx: Vec<u64>
+}
+
+priv struct PrunedDir {
+    pub abs_dir: str
+    pub rel_dir: str
+    pub depth: u64
+    pub parent_cidx: u64
+    pub entry_i: u64
+}
+
+priv struct PrunedFile {
+    pub abs_path: str
+    pub rel_dir: str
+    pub name: str
+}
+
+priv fn collect_ignore_files(
+    root_dir: str,
+    opts: view DiscoverOptions,
+    search_neg_entry: view FgPatternSet,
+    search_neg_depth: view FgPatternSet,
+    search_neg_abs_entry: view FgPatternSet,
+    search_neg_abs_depth: view FgPatternSet,
+    has_root_prune: bool,
+    root_prune_entry: view FgPatternSet,
+    root_prune_depth: view FgPatternSet,
+    root_prune_abs_entry: view FgPatternSet,
+    root_prune_abs_depth: view FgPatternSet,
+    abs_root: str,
+    known_root_gitignore_skip: bool,
+    save_cache: bool,
+    mut loaded: Vec<LoadedIgnoreFile>,
+    mut cached: Vec<CachedDir>,
+    move seed_stack: Vec<IgnoreSearchFrame>,
+    move seed_cidxs: Vec<u64>,
+) -> (Vec<PrunedDir>, Vec<PrunedFile>) needs { std.sys.Fs } fails { std.sys.IoError, RxLimitError } {
+    let pruned_dirs: Vec<PrunedDir> = []
+    let pruned_files: Vec<PrunedFile> = []
+    let has_abs: bool = search_neg_abs_entry.matchers.len() > 0u64
+        || search_neg_abs_entry.exact_set.len() > 0u64
+        || search_neg_abs_entry.exact_prefix_dirs.len() > 0u64
+        || search_neg_abs_entry.any_dir_exact.len() > 0u64
+        || search_neg_abs_entry.any_leaf_exact.len() > 0u64
+        || search_neg_abs_entry.any_ext_exact.len() > 0u64
+    let has_rp_abs: bool = has_root_prune && (
+        root_prune_abs_entry.matchers.len() > 0u64
+        || root_prune_abs_entry.exact_set.len() > 0u64
+        || root_prune_abs_entry.exact_prefix_dirs.len() > 0u64
+        || root_prune_abs_entry.any_dir_exact.len() > 0u64
+        || root_prune_abs_entry.any_leaf_exact.len() > 0u64
+        || root_prune_abs_entry.any_ext_exact.len() > 0u64
+    )
+    let stack: Vec<IgnoreSearchFrame> = seed_stack
+    let cache_idx_stack: Vec<u64> = seed_cidxs
+
+    while stack.len() > 0u64 {
+        let frame: IgnoreSearchFrame = stack.pop() catch { std.NotFound { .. } => break }
+        let cur_cidx: u64 = if save_cache {
+            cache_idx_stack.pop() catch { std.NotFound { .. } => 0u64 }
+        } else {
+            0u64
+        }
+        if frame.depth > walk.MAX_DEPTH { continue }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(frame.abs_dir) catch {
+            std.sys.IoError { path, kind } => {
+                if kind is std.sys.IoKind.Denied {
+                    fail std.sys.IoError { path, kind }
+                }
+                continue
+            }
+        }
+        let n_entries: u64 = entries.len()
+        let c_idxs: Vec<u64> = if save_cache { Vec.with_capacity<u64>(n_entries) } else { [] }
+        for i in 0u64..n_entries {
+            let nm: str = entries[i].name
+            let next_cidx: u64 = 0u64
+            if nm != "." && nm != ".." {
+                let kind: std.sys.FileKind = entries[i].kind
+                match kind {
+                    std.sys.FileKind.Dir => {
+                        let rel: str = join_rel(frame.rel_dir, nm)
+                        if !search_neg_depth.matches_raw(rel, nm)? {
+                            let child_abs: str = std.path.join(frame.abs_dir, nm)
+                            let rp_skip: bool = has_root_prune && root_prune_depth.matches_raw(rel, nm)?
+                            if rp_skip {
+                                pruned_dirs.push(PrunedDir {
+                                    abs_dir: child_abs
+                                    rel_dir: rel
+                                    depth: frame.depth + 1u64
+                                    parent_cidx: cur_cidx
+                                    entry_i: i
+                                })
+                            } else {
+                                if save_cache {
+                                    next_cidx = cached.len()
+                                    cached.push(CachedDir { entries: [], child_idx: [] })
+                                    cache_idx_stack.push(next_cidx)
+                                }
+                                stack.push(IgnoreSearchFrame {
+                                    abs_dir: child_abs
+                                    rel_dir: rel
+                                    depth: frame.depth + 1u64
+                                })
+                            }
+                        }
+                    }
+                    std.sys.FileKind.File => {
+                        if nm.len() >= 7u64 && nm.byte(0u64) == '.' {
+                            let is_gi: bool = opts.use_gitignore && nm == ".gitignore"
+                            let is_di: bool = opts.use_dot_ignore && nm == ".ignore"
+                            let is_ri: bool = nm == ".repomixignore"
+                            if (is_gi || is_di || is_ri)
+                                && !(known_root_gitignore_skip && frame.rel_dir.is_empty() && is_gi)
+                            {
+                                let rel: str = join_rel(frame.rel_dir, nm)
+                                if !search_neg_entry.matches_entry(rel, nm, false)? {
+                                    let abs_excl: bool = if has_abs {
+                                        let abs_p: str = std.path.join(abs_root, rel)
+                                        search_neg_abs_entry.matches_entry(abs_p, nm, false)?
+                                    } else {
+                                        false
+                                    }
+                                    if !abs_excl {
+                                        let abs_f: str = std.path.join(frame.abs_dir, nm)
+                                        let rp_file_skip: bool = if has_root_prune {
+                                            if root_prune_entry.matches_entry(rel, nm, false)? {
+                                                true
+                                            } else if has_rp_abs {
+                                                let abs_p2: str = std.path.join(abs_root, rel)
+                                                root_prune_abs_entry.matches_entry(abs_p2, nm, false)?
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                        if rp_file_skip {
+                                            pruned_files.push(PrunedFile {
+                                                abs_path: abs_f
+                                                rel_dir: frame.rel_dir.clone()
+                                                name: nm.clone()
+                                            })
+                                        } else if read_ignore_file_lines_fs(abs_f) is .Some(lines) {
+                                            loaded.push(LoadedIgnoreFile {
+                                                rel_dir: frame.rel_dir.clone()
+                                                name: nm.clone()
+                                                lines
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if save_cache {
+                c_idxs.push(next_cidx)
+            }
+        }
+        if save_cache {
+            cached[cur_cidx].entries = entries
+            cached[cur_cidx].child_idx = c_idxs
+        }
+    }
+    (move pruned_dirs, move pruned_files)
+}
+
+priv fn build_matcher_and_rules(loaded: [LoadedIgnoreFile]) -> (GitIgnore, Vec<RawIgnoreRule>) {
+    let matcher: GitIgnore = GitIgnore.new(true)
+    let raw_rules: Vec<RawIgnoreRule> = []
+    for i in 0u64..loaded.len {
+        let rel_dir: str = loaded[i].rel_dir
+        let lines: [str] = loaded[i].lines.view_of()
+        let rebased: Vec<str> = []
+        for l in lines {
+            raw_rules.push(RawIgnoreRule { pattern: l.clone(), rel_dir: rel_dir.clone() })
+            rebased.push(gl_apply_base_to_pattern(l, rel_dir))
+        }
+        matcher.add_patterns(rebased.view_of())
+    }
+    (matcher, raw_rules)
+}
+
+priv struct PreparedSearch {
+    pub matcher: GitIgnore
+    pub neg_entry: FgPatternSet
+    pub neg_depth: FgPatternSet
+    pub neg_abs_entry: FgPatternSet
+    pub neg_abs_depth: FgPatternSet
+    pub has_neg_abs: bool
+    pub pos_entry: FgPatternSet
+    pub include_bases: Vec<str>
+    pub include_task_bases: Vec<IncludeTaskBase>
+    pub has_root_include: bool
+    pub has_trailing_slash_static_include: bool
+    pub deferred_ignore: Vec<str>
+    pub abs_root: str
+    pub has_include: bool
+    pub cached_dirs: Vec<CachedDir>
+}
+
+priv fn build_prepared_search(
+    root_dir: str,
+    opts: view DiscoverOptions,
+    include_override: [str],
+    use_override: bool,
+    want_cache: bool,
+) -> PreparedSearch needs { std.sys.Fs } fails { std.sys.IoError, RxLimitError } {
+    let abs_root: str = std.sys.Fs.resolve(root_dir) catch { std.sys.IoError { .. } => root_dir.clone() }
+    let ctx: IgnoreContext = prepare_ignore_context(root_dir, opts)
+
+    // 1. Search ignore files matching `globby/ignore.js`
+    let search_ig_base: Vec<str> = gl_convert_ignore_for_ignore_file_search(
+        ctx.adjusted_ignore.view_of(),
+        ctx.ignore_file_names.view_of(),
+    )?
+    let search_ig_expanded: Vec<str> = gl_directory_to_glob(search_ig_base.view_of(), root_dir)
+    let search_neg_entry: FgPatternSet = FgPatternSet.new()
+    let search_neg_depth: FgPatternSet = FgPatternSet.new()
+    let search_neg_abs_entry: FgPatternSet = FgPatternSet.new()
+    let search_neg_abs_depth: FgPatternSet = FgPatternSet.new()
+    // globby `defaultIgnoredDirectories`
+    let def_ig_dirs: [str; 4] = ["**/node_modules", "**/flow-typed", "**/coverage", "**/.git"]
+    for dp in def_ig_dirs {
+        fg_add_to_set_and_depth(mut search_neg_entry, mut search_neg_depth, dp, true)?
+    }
+    for sp in search_ig_expanded {
+        if sp.starts_with("/") {
+            fg_add_to_set_and_depth(mut search_neg_abs_entry, mut search_neg_abs_depth, sp, true)?
+        } else {
+            fg_add_to_set_and_depth(mut search_neg_entry, mut search_neg_depth, sp, true)?
+        }
+    }
+
+    // 1. Read root `.gitignore` first (known ignore file optimization + exact globby semantics)
+    let known_files: Vec<LoadedIgnoreFile> = []
+    let has_known_root_gi: bool = false
+    let root_prune: Vec<str> = []
+    let root_guards: Vec<str> = []
+    let root_gi_abs: str = std.path.join(abs_root, ".gitignore")
+    let root_gi_excluded: bool = search_neg_entry.matches_entry(".gitignore", ".gitignore", false)?
+        || search_neg_abs_entry.matches_entry(root_gi_abs, ".gitignore", false)?
+    if opts.use_gitignore && !root_gi_excluded {
+        let root_gi_path: str = std.path.join(root_dir, ".gitignore")
+        if read_ignore_file_lines_fs(root_gi_path) is .Some(lines) {
+            has_known_root_gi = true
+            known_files.push(LoadedIgnoreFile { rel_dir: "", name: ".gitignore", lines })
+            let (km, kr) = build_matcher_and_rules(known_files.view_of())
+            let (rp, rg) = gl_build_prune_patterns(kr.view_of(), mut km, true)?
+            root_prune = rp
+            root_guards = rg
+        }
+    }
+
+    let rp_entry: FgPatternSet = FgPatternSet.new()
+    let rp_depth: FgPatternSet = FgPatternSet.new()
+    let rp_abs_entry: FgPatternSet = FgPatternSet.new()
+    let rp_abs_depth: FgPatternSet = FgPatternSet.new()
+    let has_root_prune: bool = root_prune.len() > 0u64
+    if has_root_prune {
+        for rp in root_prune {
+            if rp.starts_with("/") {
+                fg_add_to_set_and_depth(mut rp_abs_entry, mut rp_abs_depth, rp, true)?
+            } else {
+                fg_add_to_set_and_depth(mut rp_entry, mut rp_depth, rp, true)?
+            }
+        }
+    }
+
+    // Single-pass pruned ignore-file search that saves deferred subtrees (`pruned_dirs`/`pruned_files`)
+    // and caches directory listings so neither rescue nor file discovery re-lists visited dirs.
+    let child_files: Vec<LoadedIgnoreFile> = []
+    let cached_dirs: Vec<CachedDir> = []
+    let seed_stack: Vec<IgnoreSearchFrame> = []
+    let seed_cidxs: Vec<u64> = []
+    seed_stack.push(IgnoreSearchFrame { abs_dir: root_dir.clone(), rel_dir: "", depth: 0u64 })
+    if want_cache {
+        cached_dirs.push(CachedDir { entries: [], child_idx: [] })
+        seed_cidxs.push(0u64)
+    }
+    let (pruned_dirs, pruned_files) = collect_ignore_files(
+        root_dir, opts,
+        search_neg_entry, search_neg_depth, search_neg_abs_entry, search_neg_abs_depth,
+        has_root_prune, rp_entry, rp_depth, rp_abs_entry, rp_abs_depth,
+        abs_root, has_known_root_gi, want_cache,
+        mut child_files, mut cached_dirs, move seed_stack, move seed_cidxs,
+    )?
+
+    // Exact globby rescue: if any negation in the discovered child ignore files could rescue a
+    // root-pruned directory, walk ONLY the deferred subtrees/files (never re-listing visited dirs).
+    if has_root_prune && root_guards.len() > 0u64 && (pruned_dirs.len() > 0u64 || pruned_files.len() > 0u64) {
+        let child_rules: Vec<RawIgnoreRule> = []
+        for i in 0u64..child_files.len() {
+            let rd: str = child_files[i].rel_dir
+            for l in child_files[i].lines.view_of() {
+                child_rules.push(RawIgnoreRule { pattern: l.clone(), rel_dir: rd.clone() })
+            }
+        }
+        if gl_negations_could_rescue(child_rules.view_of(), root_guards.view_of())? {
+            for pf in pruned_files {
+                if read_ignore_file_lines_fs(pf.abs_path) is .Some(lines) {
+                    child_files.push(LoadedIgnoreFile {
+                        rel_dir: pf.rel_dir
+                        name: pf.name
+                        lines
+                    })
+                }
+            }
+            if pruned_dirs.len() > 0u64 {
+                let rescue_stack: Vec<IgnoreSearchFrame> = []
+                let rescue_cidxs: Vec<u64> = []
+                for pd in pruned_dirs {
+                    if want_cache {
+                        let cidx: u64 = cached_dirs.len()
+                        cached_dirs.push(CachedDir { entries: [], child_idx: [] })
+                        cached_dirs[pd.parent_cidx].child_idx[pd.entry_i] = cidx
+                        rescue_cidxs.push(cidx)
+                    }
+                    rescue_stack.push(IgnoreSearchFrame {
+                        abs_dir: pd.abs_dir
+                        rel_dir: pd.rel_dir
+                        depth: pd.depth
+                    })
+                }
+                let empty_e: FgPatternSet = FgPatternSet.new()
+                let empty_d: FgPatternSet = FgPatternSet.new()
+                let empty_ae: FgPatternSet = FgPatternSet.new()
+                let empty_ad: FgPatternSet = FgPatternSet.new()
+                let (_, _) = collect_ignore_files(
+                    root_dir, opts,
+                    search_neg_entry, search_neg_depth, search_neg_abs_entry, search_neg_abs_depth,
+                    false, empty_e, empty_d, empty_ae, empty_ad,
+                    abs_root, has_known_root_gi, want_cache,
+                    mut child_files, mut cached_dirs, move rescue_stack, move rescue_cidxs,
+                )?
+            }
+        }
+    }
+
+    let all_files: Vec<LoadedIgnoreFile> = []
+    for kf in known_files { all_files.push(LoadedIgnoreFile { rel_dir: kf.rel_dir.clone(), name: kf.name.clone(), lines: kf.lines.clone() }) }
+    for cf in child_files { all_files.push(LoadedIgnoreFile { rel_dir: cf.rel_dir.clone(), name: cf.name.clone(), lines: cf.lines.clone() }) }
+
+    let (matcher, all_rules) = build_matcher_and_rules(all_files.view_of())
+    let (prune_patterns, _) = gl_build_prune_patterns(all_rules.view_of(), mut matcher, false)?
+
+    // 2. Build fast-glob negative sets: directoryToGlob(adjusted_ignore) + prune_patterns (unexpanded)
+    //    Partition leading-'/' patterns as absolute negatives (matching `fast-glob` `EntryFilter._isMatchToAbsoluteNegative`).
+    let ig_expanded: Vec<str> = gl_directory_to_glob(ctx.adjusted_ignore.view_of(), root_dir)
+    let neg_entry: FgPatternSet = FgPatternSet.new()
+    let neg_depth: FgPatternSet = FgPatternSet.new()
+    let neg_abs_entry: FgPatternSet = FgPatternSet.new()
+    let neg_abs_depth: FgPatternSet = FgPatternSet.new()
+    let has_neg_abs: bool = false
+    for p in ig_expanded {
+        if p.starts_with("/") {
+            has_neg_abs = true
+            fg_add_to_set_and_depth(mut neg_abs_entry, mut neg_abs_depth, p, true)?
+        } else {
+            fg_add_to_set_and_depth(mut neg_entry, mut neg_depth, p, true)?
+        }
+    }
+    for pp in prune_patterns {
+        if pp.starts_with("/") {
+            has_neg_abs = true
+            fg_add_to_set_and_depth(mut neg_abs_entry, mut neg_abs_depth, pp, true)?
+        } else {
+            fg_add_to_set_and_depth(mut neg_entry, mut neg_depth, pp, true)?
+        }
+    }
+
+    // 3. Build positive include pattern set + static base directories (matching `fast-glob` task bases)
+    let raw_inc: Vec<str> = []
+    if use_override {
+        for p in include_override {
+            raw_inc.push(fs_escape_glob_pattern(p))
+        }
+    } else {
+        for p in opts.include_patterns {
+            raw_inc.push(fs_escape_glob_pattern(p))
+        }
+    }
+    let has_include: bool = raw_inc.len() > 0u64
+    let pos_entry: FgPatternSet = FgPatternSet.new()
+    let include_bases: Vec<str> = []
+    let include_task_bases: Vec<IncludeTaskBase> = []
+    let has_root_include: bool = !has_include
+    let has_trailing_slash_static_include: bool = false
+    if has_include {
+        let inc_expanded: Vec<str> = gl_directory_to_glob(raw_inc.view_of(), root_dir)
+        let seen_raw_bases: Set<str> = Set.new()
+        for p in inc_expanded {
+            pos_entry.add_processed(p, true)?
+            for ep in expand_brace_expansion(p)? {
+                let norm_ep: str = fs_remove_duplicate_slashes(ep)
+                if !fg_is_dynamic_pattern(norm_ep) {
+                    let norm_b: str = std.path.normalize(norm_ep)
+                    if norm_b.ends_with("/") && norm_b.len() > 1u64 {
+                        norm_b = norm_b[0..(norm_b.len() - 1u64)].clone()
+                    }
+                    if norm_b.is_empty() || norm_b == "." {
+                        has_root_include = true
+                    } else {
+                        if norm_ep.ends_with("/") {
+                            has_trailing_slash_static_include = true
+                        }
+                        include_bases.push(norm_b.clone())
+                        if !seen_raw_bases.contains(norm_ep) {
+                            seen_raw_bases.insert(norm_ep.clone())
+                            include_task_bases.push(IncludeTaskBase {
+                                raw_base: norm_ep.clone()
+                                norm_base: norm_b
+                                is_static: true
+                            })
+                        }
+                    }
+                } else {
+                    let raw_b: str = fg_raw_base_dir(norm_ep)
+                    if raw_b.is_empty() || raw_b == "." {
+                        has_root_include = true
+                    } else {
+                        let norm_b: str = std.path.normalize(raw_b)
+                        if norm_b.ends_with("/") && norm_b.len() > 1u64 {
+                            norm_b = norm_b[0..(norm_b.len() - 1u64)].clone()
+                        }
+                        if norm_b.is_empty() || norm_b == "." {
+                            has_root_include = true
+                        } else {
+                            include_bases.push(norm_b.clone())
+                            if !seen_raw_bases.contains(raw_b) {
+                                seen_raw_bases.insert(raw_b.clone())
+                                include_task_bases.push(IncludeTaskBase {
+                                    raw_base: raw_b
+                                    norm_base: norm_b
+                                    is_static: false
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PreparedSearch {
+        matcher
+        neg_entry
+        neg_depth
+        neg_abs_entry
+        neg_abs_depth
+        has_neg_abs
+        pos_entry
+        include_bases
+        include_task_bases
+        has_root_include
+        has_trailing_slash_static_include
+        deferred_ignore: ctx.deferred_ignore
+        abs_root
+        has_include
+        cached_dirs
+    }
+}
+
+priv fn dir_parent_of(rel: str) -> str {
+    let b: [u8] = rel
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            return rel[0..i].clone()
+        }
+    }
+    ""
+}
+
+priv struct ParSubtree {
+    pub abs_dir: str
+    pub rel_dir: str
+    pub depth: u64
+    pub parent_rel: str
+    pub parent_name: str
+    pub loaded: Vec<LoadedIgnoreFile>
+    pub cached: Vec<CachedDir>
+    pub pruned_dirs: Vec<PrunedDir>
+    pub pruned_files: Vec<PrunedFile>
+    pub out_files: Vec<str>
+    pub denied_path: str
+    pub limit_err: str
+    pub skip_collect: bool
+    pub skip: bool
+}
+
+priv fn par_walk_subtree(
+    root_dir: str,
+    abs_root: str,
+    mut task: ParSubtree,
+    matcher: view GitIgnore,
+    neg_entry: view FgPatternSet,
+    neg_depth: view FgPatternSet,
+    neg_abs_entry: view FgPatternSet,
+    has_neg_abs: bool,
+    deferred_ignore: [str],
+) needs { std.sys.Fs } {
+    if task.skip {
+        task.cached = []
+        return
+    }
+    let wres: Result<(), RxLimitError> = try {
+        par_walk_subtree_inner(root_dir, abs_root, mut task, matcher, neg_entry, neg_depth, neg_abs_entry, has_neg_abs, deferred_ignore)?
+        ()
+    }
+    match wres {
+        .Ok(()) => {}
+        .Err(RxLimitError { msg }) => {
+            task.limit_err = msg
+            task.cached = []
+        }
+    }
+}
+
+priv fn par_walk_subtree_inner(
+    root_dir: str,
+    abs_root: str,
+    mut task: ParSubtree,
+    matcher: view GitIgnore,
+    neg_entry: view FgPatternSet,
+    neg_depth: view FgPatternSet,
+    neg_abs_entry: view FgPatternSet,
+    has_neg_abs: bool,
+    deferred_ignore: [str],
+) needs { std.sys.Fs } fails { RxLimitError } {
+    let has_deferred: bool = deferred_ignore.len > 0u64
+    let has_cache: bool = task.cached.len() > 0u64
+    let stack: Vec<WalkFrame> = []
+    stack.push(WalkFrame {
+        abs_dir: if has_cache { "" } else { task.abs_dir.clone() }
+        rel_dir: task.rel_dir.clone()
+        depth: task.depth
+        cache_idx: 0u64
+    })
+    while stack.len() > 0u64 {
+        let frame: WalkFrame = stack.pop() catch { std.NotFound { .. } => break }
+        if frame.depth >= walk.MAX_DEPTH { continue }
+        let use_dir_cache: bool = has_cache && frame.abs_dir.is_empty()
+        let entries_live: Vec<std.sys.DirEntry> = if use_dir_cache {
+            []
+        } else {
+            std.sys.Fs.list(frame.abs_dir) catch {
+                std.sys.IoError { path, kind } => {
+                    if kind is std.sys.IoKind.Denied {
+                        task.denied_path = path
+                        task.cached = []
+                        return
+                    }
+                    continue
+                }
+            }
+        }
+        let n_entries: u64 = if use_dir_cache {
+            task.cached[frame.cache_idx].entries.len()
+        } else {
+            entries_live.len()
+        }
+        let dir_bids: Vec<u64> = matcher.scope_bids_for_dir_ro(frame.rel_dir)
+        for i in 0u64..n_entries {
+            let nm: str = if use_dir_cache {
+                task.cached[frame.cache_idx].entries[i].name
+            } else {
+                entries_live[i].name
+            }
+            if nm == "." || nm == ".." { continue }
+            let kind: std.sys.FileKind = if use_dir_cache {
+                task.cached[frame.cache_idx].entries[i].kind
+            } else {
+                entries_live[i].kind
+            }
+            let rel: str = join_rel(frame.rel_dir, nm)
+            match kind {
+                std.sys.FileKind.Dir => {
+                    if neg_depth.matches_raw(rel, nm)? { continue }
+                    let rel_slash: str = "${rel}/"
+                    if matcher.ignores_dir_in_dir_ro(rel, rel_slash, nm, dir_bids.view_of())? { continue }
+                    if use_dir_cache {
+                        let cidx: u64 = task.cached[frame.cache_idx].child_idx[i]
+                        if cidx > 0u64 {
+                            stack.push(WalkFrame {
+                                abs_dir: ""
+                                rel_dir: rel
+                                depth: frame.depth + 1u64
+                                cache_idx: cidx
+                            })
+                        } else {
+                            let parent_abs: str = if frame.rel_dir.is_empty() {
+                                root_dir.clone()
+                            } else {
+                                std.path.join(root_dir, frame.rel_dir)
+                            }
+                            stack.push(WalkFrame {
+                                abs_dir: std.path.join(parent_abs, nm)
+                                rel_dir: rel
+                                depth: frame.depth + 1u64
+                                cache_idx: 0u64
+                            })
+                        }
+                    } else {
+                        stack.push(WalkFrame {
+                            abs_dir: std.path.join(frame.abs_dir, nm)
+                            rel_dir: rel
+                            depth: frame.depth + 1u64
+                            cache_idx: 0u64
+                        })
+                    }
+                }
+                std.sys.FileKind.File => {
+                    if neg_entry.matches_entry(rel, nm, false)? { continue }
+                    if has_neg_abs {
+                        let abs_p: str = std.path.join(abs_root, rel)
+                        if neg_abs_entry.matches_entry(abs_p, nm, false)? { continue }
+                    }
+                    if matcher.ignores_file_in_dir_ro(rel, nm, dir_bids.view_of())? { continue }
+                    if has_deferred && fs_is_ignore_control_file(nm)
+                        && matches_deferred_ignore_control(rel, deferred_ignore)?
+                    {
+                        continue
+                    }
+                    task.out_files.push(rel)
+                }
+                _ => {}
+            }
+        }
+    }
+    task.cached = []
+}
+
+priv fn par_collect_check_ignore_file(
+    abs_dir: str,
+    rel_dir: str,
+    nm: str,
+    opts: view DiscoverOptions,
+    search_neg_entry: view FgPatternSet,
+    search_neg_abs_entry: view FgPatternSet,
+    has_search_abs: bool,
+    has_root_prune: bool,
+    rp_entry: view FgPatternSet,
+    rp_abs_entry: view FgPatternSet,
+    has_rp_abs: bool,
+    abs_root: str,
+    known_root_gitignore_skip: bool,
+    mut loaded: Vec<LoadedIgnoreFile>,
+    mut pruned_files: Vec<PrunedFile>,
+) needs { std.sys.Fs } fails { RxLimitError } {
+    if nm.len() < 7u64 || nm.byte(0u64) != '.' { return }
+    let is_gi: bool = opts.use_gitignore && nm == ".gitignore"
+    let is_di: bool = opts.use_dot_ignore && nm == ".ignore"
+    let is_ri: bool = nm == ".repomixignore"
+    if !(is_gi || is_di || is_ri) { return }
+    if known_root_gitignore_skip && rel_dir.is_empty() && is_gi { return }
+    let rel: str = join_rel(rel_dir, nm)
+    if search_neg_entry.matches_entry(rel, nm, false)? { return }
+    if has_search_abs {
+        let abs_p: str = std.path.join(abs_root, rel)
+        if search_neg_abs_entry.matches_entry(abs_p, nm, false)? { return }
+    }
+    let abs_f: str = std.path.join(abs_dir, nm)
+    let rp_skip: bool = if has_root_prune {
+        if rp_entry.matches_entry(rel, nm, false)? {
+            true
+        } else if has_rp_abs {
+            let abs_p2: str = std.path.join(abs_root, rel)
+            rp_abs_entry.matches_entry(abs_p2, nm, false)?
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if rp_skip {
+        pruned_files.push(PrunedFile { abs_path: abs_f, rel_dir: rel_dir.clone(), name: nm.clone() })
+    } else if read_ignore_file_lines_fs(abs_f) is .Some(lines) {
+        loaded.push(LoadedIgnoreFile { rel_dir: rel_dir.clone(), name: nm.clone(), lines })
+    }
+}
+
+priv fn try_discover_parallel(
+    root_dir: str,
+    opts: view DiscoverOptions,
+) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+    try_discover_parallel_min(root_dir, opts, 8u64)?
+}
+
+pub fn discover_parallel_forced(
+    root_dir: str,
+    opts: view DiscoverOptions,
+) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+    try_discover_parallel_min(root_dir, opts, 0u64)?
+}
+
+priv fn try_discover_parallel_min(
+    root_dir: str,
+    opts: view DiscoverOptions,
+    min_tasks: u64,
+) -> Option<DiscoverResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+    let abs_root: str = std.sys.Fs.resolve(root_dir) catch { std.sys.IoError { .. } => root_dir.clone() }
+    let ctx: IgnoreContext = prepare_ignore_context(root_dir, opts)
+    let search_ig_base: Vec<str> = gl_convert_ignore_for_ignore_file_search(
+        ctx.adjusted_ignore.view_of(),
+        ctx.ignore_file_names.view_of(),
+    )?
+    let search_ig_expanded: Vec<str> = gl_directory_to_glob(search_ig_base.view_of(), root_dir)
+    let search_neg_entry: FgPatternSet = FgPatternSet.new()
+    let search_neg_depth: FgPatternSet = FgPatternSet.new()
+    let search_neg_abs_entry: FgPatternSet = FgPatternSet.new()
+    let search_neg_abs_depth: FgPatternSet = FgPatternSet.new()
+    let has_search_abs: bool = false
+    let def_ig_dirs: [str; 4] = ["**/node_modules", "**/flow-typed", "**/coverage", "**/.git"]
+    for dp in def_ig_dirs {
+        fg_add_to_set_and_depth(mut search_neg_entry, mut search_neg_depth, dp, true)?
+    }
+    for sp in search_ig_expanded {
+        if sp.starts_with("/") {
+            has_search_abs = true
+            fg_add_to_set_and_depth(mut search_neg_abs_entry, mut search_neg_abs_depth, sp, true)?
+        } else {
+            fg_add_to_set_and_depth(mut search_neg_entry, mut search_neg_depth, sp, true)?
+        }
+    }
+
+    let known_files: Vec<LoadedIgnoreFile> = []
+    let has_known_root_gi: bool = false
+    let root_prune: Vec<str> = []
+    let root_guards: Vec<str> = []
+    let root_gi_abs: str = std.path.join(abs_root, ".gitignore")
+    let root_gi_excluded: bool = search_neg_entry.matches_entry(".gitignore", ".gitignore", false)?
+        || (has_search_abs && search_neg_abs_entry.matches_entry(root_gi_abs, ".gitignore", false)?)
+    if opts.use_gitignore && !root_gi_excluded {
+        let root_gi_path: str = std.path.join(root_dir, ".gitignore")
+        if read_ignore_file_lines_fs(root_gi_path) is .Some(lines) {
+            has_known_root_gi = true
+            known_files.push(LoadedIgnoreFile { rel_dir: "", name: ".gitignore", lines })
+            let (km, kr) = build_matcher_and_rules(known_files.view_of())
+            let (rp, rg) = gl_build_prune_patterns(kr.view_of(), mut km, true)?
+            root_prune = rp
+            root_guards = rg
+        }
+    }
+
+    let rp_entry: FgPatternSet = FgPatternSet.new()
+    let rp_depth: FgPatternSet = FgPatternSet.new()
+    let rp_abs_entry: FgPatternSet = FgPatternSet.new()
+    let rp_abs_depth: FgPatternSet = FgPatternSet.new()
+    let has_root_prune: bool = root_prune.len() > 0u64
+    let has_rp_abs: bool = false
+    if has_root_prune {
+        for rp in root_prune {
+            if rp.starts_with("/") {
+                has_rp_abs = true
+                fg_add_to_set_and_depth(mut rp_abs_entry, mut rp_abs_depth, rp, true)?
+            } else {
+                fg_add_to_set_and_depth(mut rp_entry, mut rp_depth, rp, true)?
+            }
+        }
+    }
+
+    // List root_dir and expand depth-1 directories into depth-2 parallel subtree tasks.
+    let root_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root_dir) catch {
+        std.sys.IoError { path, kind } => {
+            if kind is std.sys.IoKind.Denied {
+                fail std.sys.IoError { path, kind }
+            }
+            return .None
+        }
+    }
+    let root_extra_files: Vec<LoadedIgnoreFile> = []
+    let d1_files: Vec<LoadedIgnoreFile> = []
+    let child_files: Vec<LoadedIgnoreFile> = []
+    let top_pruned_dirs: Vec<PrunedDir> = []
+    let top_pruned_files: Vec<PrunedFile> = []
+    let top_files: Vec<(str, str)> = [] // (rel, leaf) for root + depth-1 files
+    let d1_dirs: Vec<(str, str)> = []   // (rel, leaf) for non-pruned depth-1 dirs
+    let tasks: Vec<ParSubtree> = []
+
+    for i in 0u64..root_entries.len() {
+        let nm: str = root_entries[i].name
+        if nm == "." || nm == ".." { continue }
+        match root_entries[i].kind {
+            std.sys.FileKind.File => {
+                top_files.push((nm.clone(), nm.clone()))
+                par_collect_check_ignore_file(
+                    root_dir, "", nm, opts,
+                    search_neg_entry, search_neg_abs_entry, has_search_abs,
+                    has_root_prune, rp_entry, rp_abs_entry, has_rp_abs,
+                    abs_root, has_known_root_gi, mut root_extra_files, mut top_pruned_files,
+                )?
+            }
+            std.sys.FileKind.Dir => {
+                let d1_abs: str = std.path.join(root_dir, nm)
+                if search_neg_depth.matches_raw(nm, nm)? {
+                    tasks.push(ParSubtree {
+                        abs_dir: d1_abs
+                        rel_dir: nm.clone()
+                        depth: 1u64
+                        parent_rel: ""
+                        parent_name: nm.clone()
+                        loaded: []
+                        cached: []
+                        pruned_dirs: []
+                        pruned_files: []
+                        out_files: []
+                        denied_path: ""
+                        limit_err: ""
+                        skip_collect: true
+                        skip: false
+                    })
+                    continue
+                }
+                if has_root_prune && rp_depth.matches_raw(nm, nm)? {
+                    top_pruned_dirs.push(PrunedDir {
+                        abs_dir: d1_abs, rel_dir: nm.clone(), depth: 1u64, parent_cidx: 0u64, entry_i: 0u64,
+                    })
+                    continue
+                }
+                d1_dirs.push((nm.clone(), nm.clone()))
+                let d1_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(d1_abs) catch {
+                    std.sys.IoError { path, kind } => {
+                        if kind is std.sys.IoKind.Denied {
+                            fail std.sys.IoError { path, kind }
+                        }
+                        continue
+                    }
+                }
+                for j in 0u64..d1_entries.len() {
+                    let cnm: str = d1_entries[j].name
+                    if cnm == "." || cnm == ".." { continue }
+                    let crel: str = "${nm}/${cnm}"
+                    match d1_entries[j].kind {
+                        std.sys.FileKind.File => {
+                            top_files.push((crel, cnm.clone()))
+                            par_collect_check_ignore_file(
+                                d1_abs, nm, cnm, opts,
+                                search_neg_entry, search_neg_abs_entry, has_search_abs,
+                                has_root_prune, rp_entry, rp_abs_entry, has_rp_abs,
+                                abs_root, has_known_root_gi, mut d1_files, mut top_pruned_files,
+                            )?
+                        }
+                        std.sys.FileKind.Dir => {
+                            let d2_abs: str = std.path.join(d1_abs, cnm)
+                            if search_neg_depth.matches_raw(crel, cnm)? {
+                                tasks.push(ParSubtree {
+                                    abs_dir: d2_abs
+                                    rel_dir: crel
+                                    depth: 2u64
+                                    parent_rel: nm.clone()
+                                    parent_name: cnm.clone()
+                                    loaded: []
+                                    cached: []
+                                    pruned_dirs: []
+                                    pruned_files: []
+                                    out_files: []
+                                    denied_path: ""
+                                    limit_err: ""
+                                    skip_collect: true
+                                    skip: false
+                                })
+                                continue
+                            }
+                            if has_root_prune && rp_depth.matches_raw(crel, cnm)? {
+                                top_pruned_dirs.push(PrunedDir {
+                                    abs_dir: d2_abs, rel_dir: crel, depth: 2u64, parent_cidx: 0u64, entry_i: 0u64,
+                                })
+                                continue
+                            }
+                            tasks.push(ParSubtree {
+                                abs_dir: d2_abs
+                                rel_dir: crel
+                                depth: 2u64
+                                parent_rel: nm.clone()
+                                parent_name: cnm.clone()
+                                loaded: []
+                                cached: []
+                                pruned_dirs: []
+                                pruned_files: []
+                                out_files: []
+                                denied_path: ""
+                                limit_err: ""
+                                skip_collect: false
+                                skip: false
+                            })
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if tasks.len() < min_tasks {
+        return .None
+    }
+
+    // Parallel collect across all depth-2 subtrees.
+    let n_tasks: u64 = tasks.len()
+    let tasks_mut: [ParSubtree] = tasks.items.slice_mut(0u64, n_tasks)
+    let csize: u64 = if n_tasks > 64u64 { (n_tasks + 63u64) / 64u64 } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut tasks_mut, csize) { _, mut chunk =>
+        for k in 0u64..chunk.len {
+            if chunk[k].skip_collect { continue }
+            let t_abs: str = chunk[k].abs_dir.clone()
+            let t_rel: str = chunk[k].rel_dir.clone()
+            let t_dep: u64 = chunk[k].depth
+            let s_stack: Vec<IgnoreSearchFrame> = [IgnoreSearchFrame { abs_dir: t_abs, rel_dir: t_rel.clone(), depth: t_dep }]
+            let s_cidxs: Vec<u64> = [0u64]
+            chunk[k].cached.push(CachedDir { entries: [], child_idx: [] })
+            let (pds, pfs) = collect_ignore_files(
+                root_dir, opts,
+                search_neg_entry, search_neg_depth, search_neg_abs_entry, search_neg_abs_depth,
+                has_root_prune, rp_entry, rp_depth, rp_abs_entry, rp_abs_depth,
+                abs_root, has_known_root_gi, true,
+                mut chunk[k].loaded, mut chunk[k].cached, move s_stack, move s_cidxs,
+            ) catch {
+                std.sys.IoError { path, kind } => {
+                    if kind is std.sys.IoKind.Denied {
+                        chunk[k].denied_path = path
+                    }
+                    let epd: Vec<PrunedDir> = []
+                    let epf: Vec<PrunedFile> = []
+                    (epd, epf)
+                }
+                RxLimitError { msg } => {
+                    chunk[k].limit_err = msg
+                    let epd: Vec<PrunedDir> = []
+                    let epf: Vec<PrunedFile> = []
+                    (epd, epf)
+                }
+            }
+            chunk[k].pruned_dirs = pds
+            chunk[k].pruned_files = pfs
+        }
+    }
+
+    for k in 0u64..n_tasks {
+        if !tasks[k].denied_path.is_empty() {
+            fail std.sys.IoError { path: tasks[k].denied_path.clone(), kind: std.sys.IoKind.Denied }
+        }
+        if !tasks[k].limit_err.is_empty() {
+            fail RxLimitError { msg: tasks[k].limit_err.clone() }
+        }
+    }
+
+    // Merge discovered ignore files in deterministic breadth-first depth order
+    // (root ignore files -> depth-1 ignore files -> depth-2+ subtree ignore files).
+    for lf in root_extra_files {
+        child_files.push(LoadedIgnoreFile {
+            rel_dir: lf.rel_dir.clone()
+            name: lf.name.clone()
+            lines: lf.lines.clone()
+        })
+    }
+    for lf in d1_files {
+        child_files.push(LoadedIgnoreFile {
+            rel_dir: lf.rel_dir.clone()
+            name: lf.name.clone()
+            lines: lf.lines.clone()
+        })
+    }
+    for k in 0u64..n_tasks {
+        for lf in tasks[k].loaded.view_of() {
+            child_files.push(LoadedIgnoreFile {
+                rel_dir: lf.rel_dir.clone()
+                name: lf.name.clone()
+                lines: lf.lines.clone()
+            })
+        }
+    }
+
+    // Exact globby rescue: if any negation in child ignore files could rescue a root-pruned dir,
+    // collect ignore files ONLY from deferred subtrees/files (never re-listing visited dirs).
+    if has_root_prune && root_guards.len() > 0u64 {
+        let child_rules: Vec<RawIgnoreRule> = []
+        for i in 0u64..child_files.len() {
+            let rd: str = child_files[i].rel_dir
+            for l in child_files[i].lines.view_of() {
+                child_rules.push(RawIgnoreRule { pattern: l.clone(), rel_dir: rd.clone() })
+            }
+        }
+        if gl_negations_could_rescue(child_rules.view_of(), root_guards.view_of())? {
+            for pf in top_pruned_files {
+                if read_ignore_file_lines_fs(pf.abs_path) is .Some(lines) {
+                    child_files.push(LoadedIgnoreFile { rel_dir: pf.rel_dir, name: pf.name, lines })
+                }
+            }
+            for k in 0u64..n_tasks {
+                for pf in tasks[k].pruned_files.view_of() {
+                    if read_ignore_file_lines_fs(pf.abs_path) is .Some(lines) {
+                        child_files.push(LoadedIgnoreFile { rel_dir: pf.rel_dir.clone(), name: pf.name.clone(), lines })
+                    }
+                }
+                if tasks[k].pruned_dirs.len() > 0u64 {
+                    let r_stack: Vec<IgnoreSearchFrame> = []
+                    let r_cidxs: Vec<u64> = []
+                    for pd in tasks[k].pruned_dirs.view_of() {
+                        let cidx: u64 = tasks[k].cached.len()
+                        tasks[k].cached.push(CachedDir { entries: [], child_idx: [] })
+                        tasks[k].cached[pd.parent_cidx].child_idx[pd.entry_i] = cidx
+                        r_cidxs.push(cidx)
+                        r_stack.push(IgnoreSearchFrame { abs_dir: pd.abs_dir.clone(), rel_dir: pd.rel_dir.clone(), depth: pd.depth })
+                    }
+                    let ee: FgPatternSet = FgPatternSet.new()
+                    let ed: FgPatternSet = FgPatternSet.new()
+                    let eae: FgPatternSet = FgPatternSet.new()
+                    let ead: FgPatternSet = FgPatternSet.new()
+                    let extra_loaded: Vec<LoadedIgnoreFile> = []
+                    let (_, _) = collect_ignore_files(
+                        root_dir, opts,
+                        search_neg_entry, search_neg_depth, search_neg_abs_entry, search_neg_abs_depth,
+                        false, ee, ed, eae, ead,
+                        abs_root, has_known_root_gi, true,
+                        mut extra_loaded, mut tasks[k].cached, move r_stack, move r_cidxs,
+                    )?
+                    for lf in extra_loaded {
+                        child_files.push(LoadedIgnoreFile { rel_dir: lf.rel_dir.clone(), name: lf.name.clone(), lines: lf.lines.clone() })
+                    }
+                }
+            }
+            for pd in top_pruned_dirs.view_of() {
+                let extra_loaded: Vec<LoadedIgnoreFile> = []
+                let extra_cached: Vec<CachedDir> = []
+                let r_stack: Vec<IgnoreSearchFrame> = [IgnoreSearchFrame { abs_dir: pd.abs_dir.clone(), rel_dir: pd.rel_dir.clone(), depth: pd.depth }]
+                let r_cidxs: Vec<u64> = [0u64]
+                extra_cached.push(CachedDir { entries: [], child_idx: [] })
+                let ee: FgPatternSet = FgPatternSet.new()
+                let ed: FgPatternSet = FgPatternSet.new()
+                let eae: FgPatternSet = FgPatternSet.new()
+                let ead: FgPatternSet = FgPatternSet.new()
+                let (_, _) = collect_ignore_files(
+                    root_dir, opts,
+                    search_neg_entry, search_neg_depth, search_neg_abs_entry, search_neg_abs_depth,
+                    false, ee, ed, eae, ead,
+                    abs_root, has_known_root_gi, true,
+                    mut extra_loaded, mut extra_cached, move r_stack, move r_cidxs,
+                )?
+                for lf in extra_loaded {
+                    child_files.push(LoadedIgnoreFile { rel_dir: lf.rel_dir.clone(), name: lf.name.clone(), lines: lf.lines.clone() })
+                }
+                tasks.push(ParSubtree {
+                    abs_dir: pd.abs_dir.clone()
+                    rel_dir: pd.rel_dir.clone()
+                    depth: pd.depth
+                    parent_rel: dir_parent_of(pd.rel_dir)
+                    parent_name: basename_of(pd.rel_dir)
+                    loaded: []
+                    cached: extra_cached
+                    pruned_dirs: []
+                    pruned_files: []
+                    out_files: []
+                    denied_path: ""
+                    limit_err: ""
+                    skip_collect: false
+                    skip: false
+                })
+            }
+        } else {
+            // Root-pruned dirs were NOT rescued during ignore-file search,
+            // so still include them as walk candidates if not excluded by final matcher.
+            for pd in top_pruned_dirs.view_of() {
+                tasks.push(ParSubtree {
+                    abs_dir: pd.abs_dir.clone()
+                    rel_dir: pd.rel_dir.clone()
+                    depth: pd.depth
+                    parent_rel: dir_parent_of(pd.rel_dir)
+                    parent_name: basename_of(pd.rel_dir)
+                    loaded: []
+                    cached: []
+                    pruned_dirs: []
+                    pruned_files: []
+                    out_files: []
+                    denied_path: ""
+                    limit_err: ""
+                    skip_collect: true
+                    skip: false
+                })
+            }
+        }
+    } else if top_pruned_dirs.len() > 0u64 {
+        for pd in top_pruned_dirs.view_of() {
+            tasks.push(ParSubtree {
+                abs_dir: pd.abs_dir.clone()
+                rel_dir: pd.rel_dir.clone()
+                depth: pd.depth
+                parent_rel: dir_parent_of(pd.rel_dir)
+                parent_name: basename_of(pd.rel_dir)
+                loaded: []
+                cached: []
+                pruned_dirs: []
+                pruned_files: []
+                out_files: []
+                denied_path: ""
+                limit_err: ""
+                skip_collect: true
+                skip: false
+            })
+        }
+    }
+
+    let all_files: Vec<LoadedIgnoreFile> = []
+    for kf in known_files { all_files.push(LoadedIgnoreFile { rel_dir: kf.rel_dir.clone(), name: kf.name.clone(), lines: kf.lines.clone() }) }
+    for cf in child_files { all_files.push(LoadedIgnoreFile { rel_dir: cf.rel_dir.clone(), name: cf.name.clone(), lines: cf.lines.clone() }) }
+
+    let (matcher, all_rules) = build_matcher_and_rules(all_files.view_of())
+    let (prune_patterns, _) = gl_build_prune_patterns(all_rules.view_of(), mut matcher, false)?
+    matcher.precompile_all()
+
+    let ig_expanded: Vec<str> = gl_directory_to_glob(ctx.adjusted_ignore.view_of(), root_dir)
+    let neg_entry: FgPatternSet = FgPatternSet.new()
+    let neg_depth: FgPatternSet = FgPatternSet.new()
+    let neg_abs_entry: FgPatternSet = FgPatternSet.new()
+    let neg_abs_depth: FgPatternSet = FgPatternSet.new()
+    let has_neg_abs: bool = false
+    for p in ig_expanded {
+        if p.starts_with("/") {
+            has_neg_abs = true
+            fg_add_to_set_and_depth(mut neg_abs_entry, mut neg_abs_depth, p, true)?
+        } else {
+            fg_add_to_set_and_depth(mut neg_entry, mut neg_depth, p, true)?
+        }
+    }
+    for pp in prune_patterns {
+        if pp.starts_with("/") {
+            has_neg_abs = true
+            fg_add_to_set_and_depth(mut neg_abs_entry, mut neg_abs_depth, pp, true)?
+        } else {
+            fg_add_to_set_and_depth(mut neg_entry, mut neg_depth, pp, true)?
+        }
+    }
+
+    // Filter depth-1 dirs and mark skipped tasks before parallel walk.
+    let ignored_d1: Set<str> = Set.new()
+    let empty_bids: Vec<u64> = []
+    for i in 0u64..d1_dirs.len() {
+        let drel: str = d1_dirs[i].0
+        let dnm: str = d1_dirs[i].1
+        if neg_depth.matches_raw(drel, dnm)? || matcher.ignores_dir_in_dir_ro(drel, "${drel}/", dnm, empty_bids.view_of())? {
+            ignored_d1.insert(drel.clone())
+        }
+    }
+    let n_all_tasks: u64 = tasks.len()
+    for k in 0u64..n_all_tasks {
+        let pr: str = tasks[k].parent_rel
+        let trel: str = tasks[k].rel_dir
+        let tnm: str = basename_of(trel)
+        if !pr.is_empty() && ignored_d1.contains(pr) {
+            tasks[k].skip = true
+        } else if neg_depth.matches_raw(trel, tnm)? {
+            tasks[k].skip = true
+        } else {
+            let pbids: Vec<u64> = matcher.scope_bids_for_dir_ro(pr)
+            if matcher.ignores_dir_in_dir_ro(trel, "${trel}/", tnm, pbids.view_of())? {
+                tasks[k].skip = true
+            }
+        }
+    }
+
+    // Filter root + depth-1 files on main thread.
+    let files: Vec<str> = Vec.with_capacity<str>(1024u64)
+    let has_deferred: bool = ctx.deferred_ignore.len() > 0u64
+    for i in 0u64..top_files.len() {
+        let rel: str = top_files[i].0
+        let nm: str = top_files[i].1
+        let pr: str = dir_parent_of(rel)
+        if !pr.is_empty() && ignored_d1.contains(pr) { continue }
+        if neg_entry.matches_entry(rel, nm, false)? { continue }
+        if has_neg_abs {
+            let abs_p: str = std.path.join(abs_root, rel)
+            if neg_abs_entry.matches_entry(abs_p, nm, false)? { continue }
+        }
+        let pbids: Vec<u64> = matcher.scope_bids_for_dir_ro(pr)
+        if matcher.ignores_file_in_dir_ro(rel, nm, pbids.view_of())? { continue }
+        if has_deferred && fs_is_ignore_control_file(nm)
+            && matches_deferred_ignore_control(rel, ctx.deferred_ignore.view_of())?
+        {
+            continue
+        }
+        files.push(rel.clone())
+    }
+
+    // Parallel walk + parallel cache drop across all tasks.
+    let t_mut: [ParSubtree] = tasks.items.slice_mut(0u64, n_all_tasks)
+    let wsize: u64 = if n_all_tasks > 64u64 { (n_all_tasks + 63u64) / 64u64 } else { 1u64 }
+    let def_v: [str] = ctx.deferred_ignore.view_of()
+    std.tasks.par_for_chunks_mut(mut t_mut, wsize) { _, mut chunk =>
+        for k in 0u64..chunk.len {
+            par_walk_subtree(root_dir, abs_root, mut chunk[k], matcher, neg_entry, neg_depth, neg_abs_entry, has_neg_abs, def_v)
+        }
+    }
+    for k in 0u64..n_all_tasks {
+        if !tasks[k].denied_path.is_empty() {
+            fail std.sys.IoError { path: tasks[k].denied_path.clone(), kind: std.sys.IoKind.Denied }
+        }
+        if !tasks[k].limit_err.is_empty() {
+            fail RxLimitError { msg: tasks[k].limit_err.clone() }
+        }
+        for f in tasks[k].out_files.view_of() {
+            files.push(f.clone())
+        }
+    }
+
+    .Some(DiscoverResult { files, all_repo_files: [], empty_dirs: [], all_dirs: [] })
+}
+
+priv struct WalkFrame {
+    pub abs_dir: str
+    pub rel_dir: str
+    pub depth: u64
+    pub cache_idx: u64
+}
+
+/// Discovers non-ignored files (and optionally empty/all dirs) under `root_dir`.
+pub fn discover_with_options(root_dir: str, opts: DiscoverOptions, collect_full_tree: bool) -> DiscoverResult needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+    if !opts.include_empty_directories && !collect_full_tree && opts.include_patterns.len() == 0u64 {
+        if try_discover_parallel(root_dir, opts)? is .Some(par_res) {
+            return par_res
+        }
+    }
+    discover_sequential_only(root_dir, opts, collect_full_tree)?
+}
+
+pub fn discover_sequential_only(root_dir: str, opts: DiscoverOptions, collect_full_tree: bool) -> DiscoverResult needs { std.sys.Fs } fails { std.sys.IoError, RxLimitError } {
+    let ps: PreparedSearch = build_prepared_search(root_dir, opts, [], false, true)?
+    let use_cache: bool = ps.has_root_include && ps.cached_dirs.len() > 0u64
+    let files: Vec<str> = Vec.with_capacity<str>(1024u64)
+    let all_repo_files: Vec<str> = []
+    let all_dirs: Vec<str> = []
+    let has_deferred: bool = ps.deferred_ignore.len() > 0u64
+
+    let stack: Vec<WalkFrame> = []
+    stack.push(WalkFrame {
+        abs_dir: if use_cache { "" } else { root_dir.clone() }
+        rel_dir: ""
+        depth: 0u64
+        cache_idx: 0u64
+    })
+
+    while stack.len() > 0u64 {
+        let frame: WalkFrame = stack.pop() catch { std.NotFound { .. } => break }
+        if frame.depth >= walk.MAX_DEPTH { continue }
+        let use_dir_cache: bool = use_cache && frame.abs_dir.is_empty()
+        let entries_live: Vec<std.sys.DirEntry> = if use_dir_cache {
+            []
+        } else {
+            std.sys.Fs.list(frame.abs_dir) catch {
+                std.sys.IoError { path, kind } => {
+                    if kind is std.sys.IoKind.Denied {
+                        fail std.sys.IoError { path, kind }
+                    }
+                    continue
+                }
+            }
+        }
+        let n_entries: u64 = if use_dir_cache {
+            ps.cached_dirs[frame.cache_idx].entries.len()
+        } else {
+            entries_live.len()
+        }
+        let dir_bids: Vec<u64> = if ps.has_root_include {
+            ps.matcher.scope_bids_for_dir(frame.rel_dir)
+        } else {
+            []
+        }
+        for i in 0u64..n_entries {
+            let nm: str = if use_dir_cache {
+                ps.cached_dirs[frame.cache_idx].entries[i].name
+            } else {
+                entries_live[i].name
+            }
+            if nm == "." || nm == ".." { continue }
+            let kind: std.sys.FileKind = if use_dir_cache {
+                ps.cached_dirs[frame.cache_idx].entries[i].kind
+            } else {
+                entries_live[i].kind
+            }
+            let rel: str = join_rel(frame.rel_dir, nm)
+            match kind {
+                std.sys.FileKind.Dir => {
+                    // When `--include` narrows task bases (e.g. `{a,b}/**`), `fast-glob` starts
+                    // traversal inside each base and does NOT run DeepFilter on the base dir itself.
+                    let protect_base: bool = !ps.has_root_include
+                        && is_include_base_prefix(rel, ps.include_bases.view_of())
+                    // fast-glob DeepFilter prunes dirs matched by depth-affecting negative patterns
+                    if !protect_base {
+                        if ps.neg_depth.matches_raw(rel, nm)? { continue }
+                    }
+                    // Track non-ignored directories for empty-dir / full-tree mode
+                    let need_dir_track: bool = opts.include_empty_directories || collect_full_tree
+                    let dir_slash_checked: bool = false
+                    let dir_slash_ignored: bool = false
+                    if need_dir_track {
+                        let neg_hit: bool = ps.neg_entry.matches_entry(rel, nm, true)?
+                        if !neg_hit && ps.has_neg_abs {
+                            let abs_p: str = std.path.join(ps.abs_root, rel)
+                            neg_hit = ps.neg_abs_entry.matches_entry(abs_p, nm, true)?
+                        }
+                        if !neg_hit {
+                            if ps.matcher.ignores(rel)? {
+                                neg_hit = true
+                            } else {
+                                dir_slash_checked = true
+                                dir_slash_ignored = ps.matcher.ignores("${rel}/")?
+                                neg_hit = dir_slash_ignored
+                            }
+                        }
+                        if !neg_hit {
+                            all_dirs.push(rel.clone())
+                        }
+                    }
+                    // Also skip descending if `ignore` already excludes the directory itself
+                    if !protect_base {
+                        let skip_dir: bool = if dir_slash_checked {
+                            dir_slash_ignored
+                        } else if ps.has_root_include {
+                            let rel_slash: str = "${rel}/"
+                            ps.matcher.ignores_dir_in_dir(rel, rel_slash, nm, dir_bids.view_of())?
+                        } else {
+                            ps.matcher.ignores("${rel}/")?
+                        }
+                        if skip_dir { continue }
+                    }
+                    if use_dir_cache {
+                        let cidx: u64 = ps.cached_dirs[frame.cache_idx].child_idx[i]
+                        if cidx > 0u64 {
+                            stack.push(WalkFrame {
+                                abs_dir: ""
+                                rel_dir: rel
+                                depth: frame.depth + 1u64
+                                cache_idx: cidx
+                            })
+                        } else {
+                            // Dir was skipped during ignore-file search (e.g. `flow-typed`/`coverage`);
+                            // descend live via `Fs.list` so file discovery stays exact.
+                            let parent_abs: str = if frame.rel_dir.is_empty() {
+                                root_dir.clone()
+                            } else {
+                                std.path.join(root_dir, frame.rel_dir)
+                            }
+                            stack.push(WalkFrame {
+                                abs_dir: std.path.join(parent_abs, nm)
+                                rel_dir: rel
+                                depth: frame.depth + 1u64
+                                cache_idx: 0u64
+                            })
+                        }
+                    } else {
+                        stack.push(WalkFrame {
+                            abs_dir: std.path.join(frame.abs_dir, nm)
+                            rel_dir: rel
+                            depth: frame.depth + 1u64
+                            cache_idx: 0u64
+                        })
+                    }
+                }
+                std.sys.FileKind.File => {
+                    let rel_ignored: bool = ps.neg_entry.matches_entry(rel, nm, false)?
+                    if !rel_ignored && ps.has_neg_abs {
+                        let abs_p: str = std.path.join(ps.abs_root, rel)
+                        rel_ignored = ps.neg_abs_entry.matches_entry(abs_p, nm, false)?
+                    }
+                    if !rel_ignored {
+                        rel_ignored = if ps.has_root_include {
+                            ps.matcher.ignores_file_in_dir(rel, nm, dir_bids.view_of())?
+                        } else {
+                            ps.matcher.ignores(rel)?
+                        }
+                    }
+                    if !rel_ignored && has_deferred && fs_is_ignore_control_file(nm)
+                        && matches_deferred_ignore_control(rel, ps.deferred_ignore.view_of())?
+                    {
+                        rel_ignored = true
+                    }
+                    if !rel_ignored && collect_full_tree {
+                        all_repo_files.push(rel.clone())
+                    }
+                    if !ps.has_trailing_slash_static_include && rel_ignored {
+                        continue
+                    }
+                    if !ps.has_include {
+                        if !rel_ignored {
+                            files.push(rel)
+                        }
+                    } else {
+                        let matched_static: bool = false
+                        for tb in ps.include_task_bases.view_of() {
+                            if !tb.is_static || rel != tb.norm_base { continue }
+                            let cand: str = tb.raw_base.clone()
+                            let match_p: str = fg_remove_leading_dot_segment(cand)
+                            if cand.ends_with("/") {
+                                let cand_ignored: bool = ps.neg_entry.matches_entry(match_p, nm, false)?
+                                if !cand_ignored && ps.has_neg_abs {
+                                    let abs_m: str = std.path.join(ps.abs_root, match_p)
+                                    cand_ignored = ps.neg_abs_entry.matches_entry(abs_m, nm, false)?
+                                }
+                                if !cand_ignored {
+                                    cand_ignored = ps.matcher.ignores(match_p)?
+                                }
+                                if !cand_ignored && has_deferred && fs_is_ignore_control_file(nm)
+                                    && matches_deferred_ignore_control(cand, ps.deferred_ignore.view_of())?
+                                {
+                                    cand_ignored = true
+                                }
+                                if !cand_ignored && ps.pos_entry.matches_entry(match_p, nm, false)? {
+                                    files.push(cand)
+                                    matched_static = true
+                                    break
+                                }
+                            } else if !rel_ignored && ps.pos_entry.matches_entry(match_p, nm, false)? {
+                                files.push(cand)
+                                matched_static = true
+                                break
+                            }
+                        }
+                        if !matched_static && !rel_ignored {
+                            if !ps.has_root_include && ps.include_task_bases.len() > 0u64 {
+                                for tb in ps.include_task_bases.view_of() {
+                                    if tb.is_static { continue }
+                                    let cand: str = if rel == tb.norm_base {
+                                        tb.raw_base.clone()
+                                    } else if rel.starts_with("${tb.norm_base}/") {
+                                        let sub: str = rel[(tb.norm_base.len() + 1u64)..rel.len()]
+                                        "${tb.raw_base}/${sub}"
+                                    } else {
+                                        continue
+                                    }
+                                    let match_p: str = fg_remove_leading_dot_segment(cand)
+                                    if ps.pos_entry.matches_entry(match_p, nm, false)? {
+                                        files.push(cand)
+                                        break
+                                    }
+                                }
+                            } else if ps.has_root_include && ps.pos_entry.matches_entry(rel, nm, false)? {
+                                files.push(rel)
+                            }
+                        }
+                    }
+                }
+                std.sys.FileKind.Symlink => {}
+                std.sys.FileKind.Other => {}
+            }
+        }
+    }
+
+    // Compute empty dirs (non-ignored dirs whose readdir shows no non-dot entry,
+    // matching Repomix `findEmptyDirectories`: `entries.some(e => !e.startsWith('.'))`).
+    // Unreadable directories count as not empty.
+    let empty_dirs: Vec<str> = []
+    if opts.include_empty_directories && all_dirs.len() > 0u64 {
+        for d in all_dirs {
+            let out_d_opt: Option<str> = if !ps.has_include {
+                .Some(d.clone())
+            } else if !ps.has_root_include && ps.include_task_bases.len() > 0u64 {
+                let found_d: Option<str> = .None
+                for tb in ps.include_task_bases.view_of() {
+                    if tb.is_static { continue }
+                    if !d.starts_with("${tb.norm_base}/") { continue }
+                    let sub: str = d[(tb.norm_base.len() + 1u64)..d.len()]
+                    let cand: str = "${tb.raw_base}/${sub}"
+                    let match_p: str = fg_remove_leading_dot_segment(cand)
+                    if ps.pos_entry.matches_entry(match_p, basename_of(d), true)? {
+                        found_d = .Some(cand)
+                        break
+                    }
+                }
+                found_d
+            } else if ps.pos_entry.matches_entry(d, basename_of(d), true)? {
+                .Some(d.clone())
+            } else {
+                .None
+            }
+            if out_d_opt is .Some(out_d) {
+                let d_abs: str = std.path.join(root_dir, d)
+                let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(d_abs)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if entries_opt is .Some(entries) {
+                    let has_visible: bool = false
+                    for e in entries {
+                        if e.name != "." && e.name != ".." && !e.name.starts_with(".") {
+                            has_visible = true
+                            break
+                        }
+                    }
+                    if !has_visible {
+                        empty_dirs.push(out_d)
+                    }
+                }
+            }
+        }
+    }
+
+    DiscoverResult { files, all_repo_files, empty_dirs, all_dirs }
+}
+
+/// Filters explicit `--stdin` file paths against `.gitignore`, `.ignore`, `.repomixignore`,
+/// `.git/info/exclude`, default ignore patterns, custom `--ignore` patterns, and `output_rel`,
+/// matching Repomix's `searchFiles(..., explicitFiles)` behavior.
+pub fn filter_stdin_paths(root_dir: str, abs_paths: [str], opts: DiscoverOptions) -> Vec<str> needs { std.sys.Fs } fails { RxLimitError } {
+    let ps: PreparedSearch = build_prepared_search(root_dir, opts, [], false, false) catch {
+        std.sys.IoError { .. } => return []
+        RxLimitError { msg } => fail RxLimitError { msg }
+    }
+    let has_deferred: bool = ps.deferred_ignore.len() > 0u64
+    let kept: Vec<str> = Vec.with_capacity<str>(abs_paths.len)
+    for abs_p in abs_paths {
+        let rel: str = rel_path_posix(root_dir, abs_p)
+        if rel.is_empty() || rel == "." {
+            continue
+        }
+        let leaf: str = basename_of(rel)
+        if ps.neg_entry.matches_entry(rel, leaf, false)? {
+            continue
+        }
+        if ps.has_neg_abs {
+            let full_p: str = std.path.join(ps.abs_root, rel)
+            if ps.neg_abs_entry.matches_entry(full_p, leaf, false)? {
+                continue
+            }
+        }
+        let outside: bool = rel == ".." || rel.starts_with("../")
+        if !outside && ps.matcher.ignores(rel)? {
+            continue
+        }
+        if has_deferred && fs_is_ignore_control_file(leaf)
+            && matches_deferred_ignore_control(rel, ps.deferred_ignore.view_of())?
+        {
+            continue
+        }
+        kept.push(abs_p.clone())
+    }
+    move kept
+}
+
+/// Stage-1 compatible convenience wrapper.
+pub fn discover_files(root_dir: str, output_rel: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RxLimitError } {
+    let opts: DiscoverOptions = DiscoverOptions {
+        output_rel: output_rel.clone()
+        use_gitignore: true
+        use_dot_ignore: true
+        use_default_patterns: true
+        include_patterns: []
+        ignore_custom_patterns: []
+        include_empty_directories: false
+    }
+    let res: DiscoverResult = discover_with_options(root_dir, opts, false)?
+    move res.files
+}
+
+/// Computes unique root labels for multi-directory packing (matching Repomix `buildRootLabels`).
+pub fn build_root_labels(root_dirs: [str], cwd: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let labels: Vec<str> = []
+    let norm_cwd: str = std.path.normalize(cwd)
+    if norm_cwd.ends_with("/") && norm_cwd.len() > 1u64 {
+        norm_cwd = norm_cwd[0..(norm_cwd.len() - 1u64)].clone()
+    }
+    let cwd_prefix: str = "${norm_cwd}/"
+    for idx in 0u64..root_dirs.len {
+        let rd: str = std.path.normalize(root_dirs[idx])
+        if rd.ends_with("/") && rd.len() > 1u64 {
+            rd = rd[0..(rd.len() - 1u64)].clone()
+        }
+        let base_label: str = if rd.starts_with(cwd_prefix) {
+            rd[cwd_prefix.len()..rd.len()].clone()
+        } else if rd == "." || rd == norm_cwd {
+            basename_of(norm_cwd)
+        } else if !rd.starts_with("/") && !rd.starts_with("..") {
+            rd.clone()
+        } else {
+            let bn: str = basename_of(rd)
+            if bn.is_empty() { "root-${idx + 1u64}" } else { bn }
+        }
+        let cand: str = base_label.clone()
+        let suf: u64 = 2u64
+        while seen.contains(cand) {
+            cand = "${base_label}-${suf}"
+            suf += 1u64
+        }
+        seen.insert(cand.clone())
+        labels.push(cand)
+    }
+    move labels
+}
+
+/// Computes relative path from `base_abs` to `target_abs` (POSIX `/`, matching `path.relative`).
+pub fn rel_path_posix(base_abs: str, target_abs: str) -> str {
+    let nb: str = std.path.normalize(base_abs)
+    let nt: str = std.path.normalize(target_abs)
+    let bsegs: Vec<str> = []
+    let tsegs: Vec<str> = []
+    let bb: [u8] = nb
+    let s0: u64 = 0u64
+    for i in 0u64..(bb.len + 1u64) {
+        if i == bb.len || bb[i] == '/' {
+            if i > s0 { bsegs.push(nb[s0..i].clone()) }
+            s0 = i + 1u64
+        }
+    }
+    let tb: [u8] = nt
+    s0 = 0u64
+    for i in 0u64..(tb.len + 1u64) {
+        if i == tb.len || tb[i] == '/' {
+            if i > s0 { tsegs.push(nt[s0..i].clone()) }
+            s0 = i + 1u64
+        }
+    }
+    let common: u64 = 0u64
+    while common < bsegs.len() && common < tsegs.len() && bsegs[common] == tsegs[common] {
+        common += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let first: bool = true
+    for _ in common..bsegs.len() {
+        if !first { out.push_byte('/') }
+        out.push_str("..")
+        first = false
+    }
+    for k in common..tsegs.len() {
+        if !first { out.push_byte('/') }
+        out.push_str(tsegs[k])
+        first = false
+    }
+    if first { return "." }
+    out.to_str() catch { std.Malformed { .. } => nt }
+}

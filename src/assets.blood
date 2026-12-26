@@ -1,0 +1,138 @@
+/// Embedded BPE vocabularies, legacy encoding tables, and stall-free safe output writing.
+namespace bloodmix
+
+extern service NativeAssets {
+    fn asset_len(id: u32) -> u64 = "bm_asset_len"
+    fn asset_copy(id: u32, mut dst: [u8]) -> u64 = "bm_asset_copy"
+    fn write_file_safe(path: [u8], data: [u8]) -> i32 = "bm_write_file_safe"
+    fn is_executable_file(path: [u8]) -> i32 = "bm_is_executable_file"
+}
+
+pub const ASSET_O200K: u32 = 0u32
+pub const ASSET_CL100K: u32 = 1u32
+pub const ASSET_P50K: u32 = 2u32
+pub const ASSET_R50K: u32 = 3u32
+pub const ASSET_JSCHARDET: u32 = 4u32
+pub const ASSET_ICONV_DBCS: u32 = 5u32
+
+pub struct AssetError {
+    pub msg: str
+}
+
+/// Decompresses an embedded zstd asset by ID.
+pub fn load_embedded_asset(id: u32, max_out: u64) -> Vec<u8> needs { NativeAssets } fails { AssetError } {
+    let comp_len: u64 = NativeAssets.asset_len(id)
+    if comp_len == 0u64 {
+        fail AssetError { msg: "unknown embedded asset id $id" }
+    }
+    let comp: Vec<u8> = Vec.with_capacity<u8>(comp_len)
+    for _ in 0u64..comp_len {
+        comp.push(0u8)
+    }
+    let copied: u64 = NativeAssets.asset_copy(id, mut comp.items.slice_mut(0u64, comp_len))
+    if copied != comp_len {
+        fail AssetError { msg: "failed to copy embedded asset id $id" }
+    }
+    let raw: Vec<u8> = std.compress.zstd.decompress(comp.view_of(), max_out) catch {
+        _ => fail AssetError { msg: "failed to decompress embedded asset id $id" }
+    }
+    move raw
+}
+
+/// Parses our compact binary BPE format (`[u32 LE count]`, then `count` entries of
+/// `len==0` (gap), `len=1..254` + bytes, or `len=255` + `u16 LE len` + bytes) into a `pulse.Tokenizer`.
+priv fn parse_bpe_binary(raw: [u8], kind: pulse.PreTokKind, move specials: Vec<pulse.SpecialToken>) -> pulse.Tokenizer fails { AssetError } {
+    let n: u64 = raw.len
+    if n < 4u64 {
+        fail AssetError { msg: "corrupt embedded vocab: too short" }
+    }
+    let count: u64 = raw[0].to_u64()
+        | (raw[1].to_u64() << 8u64)
+        | (raw[2].to_u64() << 16u64)
+        | (raw[3].to_u64() << 24u64)
+    let pool: Vec<u8> = Vec.with_capacity<u8>(n)
+    let entry_off: Vec<u32> = Vec.with_capacity<u32>(count)
+    let entry_len: Vec<u16> = Vec.with_capacity<u16>(count)
+    let entry_rank: Vec<u32> = Vec.with_capacity<u32>(count)
+
+    let pos: u64 = 4u64
+    for rank in 0u64..count {
+        if pos >= n {
+            fail AssetError { msg: "corrupt embedded vocab: truncated entry" }
+        }
+        let tag: u8 = raw[pos]
+        pos += 1u64
+        if tag == 0u8 {
+            continue
+        }
+        let tok_len: u64 = if tag < 255u8 {
+            tag.to_u64()
+        } else {
+            if pos + 2u64 > n {
+                fail AssetError { msg: "corrupt embedded vocab: truncated extended len" }
+            }
+            let l: u64 = raw[pos].to_u64() | (raw[pos + 1u64].to_u64() << 8u64)
+            pos += 2u64
+            l
+        }
+        if pos + tok_len > n {
+            fail AssetError { msg: "corrupt embedded vocab: truncated token bytes" }
+        }
+        let off: u32 = pool.len().to_u32()
+        pool.push_bytes(raw[pos..(pos + tok_len)])
+        pos += tok_len
+        entry_off.push(off)
+        entry_len.push(tok_len.to_u16())
+        entry_rank.push(rank.to_u32())
+    }
+    pulse.Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)
+}
+
+/// Checks if an encoding name is one of Repomix 1.19.0's supported encodings.
+pub fn is_supported_encoding(name: str) -> bool {
+    name == "o200k_base"
+        || name == "cl100k_base"
+        || name == "p50k_base"
+        || name == "p50k_edit"
+        || name == "r50k_base"
+}
+
+/// Loads an embedded tokenizer by Repomix encoding name. No external files needed.
+pub fn load_embedded_tokenizer(encoding_name: str) -> pulse.Tokenizer needs { NativeAssets } fails { AssetError } {
+    let asset_id: u32 = if encoding_name == "o200k_base" {
+        ASSET_O200K
+    } else if encoding_name == "cl100k_base" {
+        ASSET_CL100K
+    } else if encoding_name == "p50k_base" || encoding_name == "p50k_edit" {
+        ASSET_P50K
+    } else if encoding_name == "r50k_base" {
+        ASSET_R50K
+    } else {
+        fail AssetError { msg: "Invalid tokenCountEncoding: '$encoding_name'. Supported encodings: o200k_base, cl100k_base, p50k_base, p50k_edit, r50k_base" }
+    }
+    let kind: pulse.PreTokKind = pulse.pretok_kind_for(encoding_name) catch {
+        pulse.LoadError.BadFormat | pulse.LoadError.InvalidBase64 | pulse.LoadError.InvalidRank | pulse.LoadError.UnknownEncoding => {
+            fail AssetError { msg: "unknown token encoding: $encoding_name" }
+        }
+    }
+    let specials: Vec<pulse.SpecialToken> = pulse.special_tokens_for(encoding_name)
+    let raw: Vec<u8> = load_embedded_asset(asset_id, 4_194_304u64)?
+    parse_bpe_binary(raw.view_of(), kind, move specials)?
+}
+
+/// Writes `data` to `path` avoiding ext4 O_TRUNC overwrite stalls while preserving symlinks,
+/// permissions, and protecting existing files against ENOSPC via posix_fallocate.
+pub fn write_output_file_safe(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs, NativeAssets } {
+    // Ensure parent directory exists (matching Repomix's fs.mkdir(..., { recursive: true }))
+    let parent: str = std.path.parent(path) catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => return .Err("failed to create output directory: $parent")
+        }
+    }
+    let rc: i32 = NativeAssets.write_file_safe(path, data)
+    if rc != 0i32 {
+        return .Err("failed to write output file '$path' (errno $rc)")
+    }
+    .Ok(())
+}

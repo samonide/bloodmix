@@ -1,0 +1,1307 @@
+/// Exact port of `picomatch 2.3.2` + `braces 3.0.3` expansion (MIT License) as used by
+/// `fast-glob 3.3.3` and `micromatch 4.0.8` for Repomix `--include`, `--ignore`, default
+/// ignores, and `globby` prune patterns.
+namespace bloodmix
+
+pub struct PicoOptions {
+    pub dot: bool
+    pub nocase: bool
+    pub nobrace: bool
+    pub noext: bool
+    pub noglobstar: bool
+    pub strict_slashes: bool
+    pub contains: bool
+    pub nonegate: bool
+    pub posix: bool
+}
+
+pub fn PicoOptions.default_fg() -> PicoOptions {
+    PicoOptions {
+        dot: true
+        nocase: false
+        nobrace: false
+        noext: false
+        noglobstar: false
+        strict_slashes: false
+        contains: false
+        nonegate: false
+        posix: true
+    }
+}
+
+pub struct PicoMatcher {
+    pub pattern: str
+    pub regex: Rx
+    pub negated: bool
+    pub negated_extglob: bool
+    pub nocase: bool
+}
+
+priv const PM_DOT_LIT: str = "\\."
+priv const PM_PLUS_LIT: str = "\\+"
+priv const PM_SLASH_LIT: str = "\\/"
+priv const PM_ONE_CHAR: str = "(?=.)"
+priv const PM_QMARK: str = "[^/]"
+priv const PM_END_ANCHOR: str = "(?:\\/|$)"
+priv const PM_START_ANCHOR: str = "(?:^|\\/)"
+priv const PM_DOTS_SLASH: str = "\\.{1,2}(?:\\/|$)"
+priv const PM_NO_DOT: str = "(?!\\.)"
+priv const PM_NO_DOT_SLASH: str = "(?!\\.{0,1}(?:\\/|$))"
+priv const PM_NO_DOTS_SLASH: str = "(?!\\.{1,2}(?:\\/|$))"
+priv const PM_QMARK_NO_DOT: str = "[^.\\/]"
+priv const PM_STAR: str = "[^/]*?"
+priv const PM_NO_DOTS: str = "(?!(?:^|\\/)\\.{1,2}(?:\\/|$))"
+
+priv fn pm_globstar(dot: bool) -> str {
+    if dot {
+        "(?:(?:(?!(?:^|\\/)\\.{1,2}(?:\\/|$)).)*?)"
+    } else {
+        "(?:(?:(?!(?:^|\\/)\\.).)*?)"
+    }
+}
+
+priv fn pm_is_regex_special(c: u8) -> bool {
+    c == '-' || c == '*' || c == '+' || c == '?' || c == '.' || c == '^'
+        || c == '$' || c == '{' || c == '}' || c == '(' || c == ')'
+        || c == '|' || c == '[' || c == ']'
+}
+
+priv fn pm_escape_regex(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len + 4u64)
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if pm_is_regex_special(c) {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn pm_escape_last(input: str, target: u8) -> str {
+    let b: [u8] = input
+    let idx: u64 = b.len
+    while idx > 0u64 {
+        idx -= 1u64
+        if b[idx] == target {
+            let bs: u64 = 0u64
+            while bs < idx && b[idx - 1u64 - bs] == '\\' {
+                bs += 1u64
+            }
+            if (bs % 2u64) == 0u64 {
+                let pfx: str = input[0..idx]
+                let sfx: str = input[idx..b.len]
+                return "${pfx}\\${sfx}"
+            }
+        }
+    }
+    input.clone()
+}
+
+priv fn pm_has_regex_chars(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if pm_is_regex_special(b[i]) { return true }
+    }
+    false
+}
+
+priv fn pm_posix_source(name: str) -> str {
+    if name == "alnum" { "a-zA-Z0-9" }
+    else if name == "alpha" { "a-zA-Z" }
+    else if name == "ascii" { "\\x00-\\x7F" }
+    else if name == "blank" { " \\t" }
+    else if name == "cntrl" { "\\x00-\\x1F\\x7F" }
+    else if name == "digit" { "0-9" }
+    else if name == "graph" { "\\x21-\\x7E" }
+    else if name == "lower" { "a-z" }
+    else if name == "print" { "\\x20-\\x7E " }
+    else if name == "punct" { "\\-!\"#$%&'()\\*+,./:;<=>?@[\\]^_`{|}~" }
+    else if name == "space" { " \\t\\r\\n\\v\\f" }
+    else if name == "upper" { "A-Z" }
+    else if name == "word" { "A-Za-z0-9_" }
+    else if name == "xdigit" { "A-Fa-f0-9" }
+    else { "" }
+}
+
+priv fn pm_replace_shortcut(input: str) -> str {
+    if input == "***" { "*" }
+    else if input == "**/**" { "**" }
+    else if input == "**/**/**" { "**" }
+    else { input.clone() }
+}
+
+priv fn pm_remove_prefix(input: str) -> (str, bool) {
+    let s: str = input.clone()
+    let stripped: bool = false
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+        stripped = true
+    }
+    (s, stripped)
+}
+
+priv fn pm_is_word_str(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 { return false }
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pm_fastpaths_create(s: str, dot: bool, noglobstar: bool) -> str {
+    let nodot: str = if dot { PM_NO_DOTS } else { PM_NO_DOT }
+    let slash_dot: str = if dot { PM_NO_DOTS_SLASH } else { PM_NO_DOT }
+    let gs: str = if noglobstar { PM_STAR } else { pm_globstar(dot) }
+    if s == "*" {
+        return "${nodot}${PM_ONE_CHAR}${PM_STAR}"
+    }
+    if s == ".*" {
+        return "${PM_DOT_LIT}${PM_ONE_CHAR}${PM_STAR}"
+    }
+    if s == "*.*" {
+        return "${nodot}${PM_STAR}${PM_DOT_LIT}${PM_ONE_CHAR}${PM_STAR}"
+    }
+    if s == "*/*" {
+        return "${nodot}${PM_STAR}${PM_SLASH_LIT}${PM_ONE_CHAR}${slash_dot}${PM_STAR}"
+    }
+    if s == "**" {
+        return "${nodot}${gs}"
+    }
+    if s == "**/*" {
+        return "(?:${nodot}${gs}${PM_SLASH_LIT})?${slash_dot}${PM_ONE_CHAR}${PM_STAR}"
+    }
+    if s == "**/*.*" {
+        return "(?:${nodot}${gs}${PM_SLASH_LIT})?${slash_dot}${PM_STAR}${PM_DOT_LIT}${PM_ONE_CHAR}${PM_STAR}"
+    }
+    if s == "**/.*" {
+        return "(?:${nodot}${gs}${PM_SLASH_LIT})?${PM_DOT_LIT}${PM_ONE_CHAR}${PM_STAR}"
+    }
+    // Check /^(.*?)\.(\w+)$/
+    let b: [u8] = s
+    let last_dot: u64 = b.len
+    let k: u64 = b.len
+    while k > 0u64 {
+        k -= 1u64
+        if b[k] == '.' { last_dot = k; break }
+    }
+    if last_dot < b.len && last_dot + 1u64 < b.len {
+        let ext: str = s[(last_dot + 1u64)..b.len]
+        if pm_is_word_str(ext) {
+            let head: str = s[0..last_dot]
+            let hs: str = pm_fastpaths_create(head, dot, noglobstar)
+            if !hs.is_empty() {
+                return "${hs}${PM_DOT_LIT}${ext}"
+            }
+        }
+    }
+    ""
+}
+
+priv fn pm_fastpaths(input: str, opts: PicoOptions) -> str {
+    let inp: str = pm_replace_shortcut(input)
+    let (stripped, _) = pm_remove_prefix(inp)
+    let src: str = pm_fastpaths_create(stripped, opts.dot, opts.noglobstar)
+    if !src.is_empty() && !opts.strict_slashes {
+        return "${src}${PM_SLASH_LIT}?"
+    }
+    src
+}
+
+priv fn pm_should_use_inner_fastpath(input: str) -> bool {
+    let b: [u8] = input
+    if b.len == 0u64 { return false }
+    if b[0] == '*' || b[0] == '!' { return false }
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c == '/' || c == '(' || c == ')' || c == '[' || c == ']'
+            || c == '{' || c == '}' || c == '"'
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pm_inner_fastpath(input: str, opts: PicoOptions) -> str {
+    let b: [u8] = input
+    let qmark_no_dot: str = if opts.dot { PM_QMARK } else { PM_QMARK_NO_DOT }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len * 2u64 + 8u64)
+    let has_bs: bool = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let esc: bool = false
+        if b[i] == '\\' && i + 1u64 < b.len {
+            let nc: u8 = b[i + 1u64]
+            if nc == '\\' || nc == '*' || nc == '?' || nc == '.'
+                || pm_is_regex_special(nc)
+            {
+                if nc == '\\' {
+                    has_bs = true
+                    let j: u64 = i
+                    while j < b.len && b[j] == '\\' { j += 1u64 }
+                    out.push_str(input[i..j])
+                    i = j
+                    continue
+                }
+                esc = true
+                i += 1u64
+            }
+        }
+        let ch: u8 = b[i]
+        if ch == '\\' {
+            has_bs = true
+            let j: u64 = i
+            while j < b.len && b[j] == '\\' { j += 1u64 }
+            out.push_str(input[i..j])
+            i = j
+            continue
+        }
+        if ch == '?' {
+            if esc {
+                out.push_byte('\\')
+                out.push_byte('?')
+                i += 1u64
+            } else if i == 0u64 {
+                out.push_str(qmark_no_dot)
+                i += 1u64
+                while i < b.len && b[i] == '?' {
+                    out.push_str(PM_QMARK)
+                    i += 1u64
+                }
+            } else {
+                while i < b.len && b[i] == '?' {
+                    out.push_str(PM_QMARK)
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if ch == '.' {
+            out.push_str(PM_DOT_LIT)
+            i += 1u64
+            continue
+        }
+        if ch == '*' {
+            if esc {
+                out.push_byte('\\')
+                out.push_byte('*')
+                i += 1u64
+                if i < b.len && b[i] == '*' {
+                    out.push_str(PM_STAR)
+                    while i < b.len && b[i] == '*' { i += 1u64 }
+                }
+            } else {
+                out.push_str(PM_STAR)
+                while i < b.len && b[i] == '*' { i += 1u64 }
+            }
+            continue
+        }
+        if pm_is_regex_special(ch) {
+            out.push_byte('\\')
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    let res: str = out.to_str() catch { std.Malformed { .. } => "" }
+    if has_bs {
+        // Collapse backslashes like picomatch: odd -> '\', even -> '\\'
+        let rb: [u8] = res
+        let out2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rb.len)
+        let k: u64 = 0u64
+        while k < rb.len {
+            if rb[k] == '\\' {
+                let j: u64 = k
+                while j < rb.len && rb[j] == '\\' { j += 1u64 }
+                let run: u64 = j - k
+                if (run % 2u64) == 0u64 {
+                    out2.push_str("\\\\")
+                } else {
+                    out2.push_byte('\\')
+                }
+                k = j
+            } else {
+                out2.push_byte(rb[k])
+                k += 1u64
+            }
+        }
+        res = out2.to_str() catch { std.Malformed { .. } => "" }
+    }
+    res
+}
+
+priv fn pm_is_non_special(c: u8) -> bool {
+    c != '@' && c != '!' && c != '[' && c != ']' && c != ',' && c != '.'
+        && c != '$' && c != '*' && c != '+' && c != '?' && c != '^'
+        && c != '{' && c != '}' && c != '(' && c != ')' && c != '|'
+        && c != '\\' && c != '/'
+}
+
+priv struct PmTok {
+    pub kind: u8 // 0=bos,1=text,2=slash,3=dot,4=dots,5=qmark,6=star,7=globstar,8=bracket,9=brace,10=comma,11=paren,12=at,13=plus,14=qext,15=neg,16=starext,17=maybe_slash
+    pub value: str
+    pub output: str
+    pub extglob: bool
+    pub is_star_rep: bool
+    pub posix: bool
+    pub comma: bool
+    pub dots: bool
+    pub out_idx: u64
+    pub tok_idx: u64
+}
+
+priv struct PmExt {
+    pub kind: u8 // 1=neg, 2=qmark, 3=plus, 4=star, 5=at
+    pub open: str
+    pub close: str
+    pub inner: str
+    pub parens: i32
+    pub prev_kind: u8
+    pub out_before: str
+    pub start_idx: u64
+    pub tok_idx: u64
+}
+
+priv fn pm_ext_open(ch: u8) -> (u8, str, str) {
+    if ch == '!' { (1u8, "(?:(?!(?:", "))[^/]*?)") }
+    else if ch == '?' { (2u8, "(?:", ")?") }
+    else if ch == '+' { (3u8, "(?:", ")+") }
+    else if ch == '*' { (4u8, "(?:", ")*") }
+    else { (5u8, "(?:", ")") }
+}
+
+priv struct PmState {
+    pub tokens: Vec<PmTok>
+    pub extglobs: Vec<PmExt>
+    pub output: str
+    pub braces: i32
+}
+
+priv fn pm_push_tok(mut st: PmState, move tok: PmTok) {
+    let prev_idx: u64 = st.tokens.len() - 1u64
+    if st.tokens[prev_idx].kind == 7u8 {
+        let is_br: bool = st.braces > 0i32 && (tok.kind == 10u8 || tok.kind == 9u8)
+        let is_ex: bool = tok.extglob || (st.extglobs.len() > 0u64 && (tok.value == "|" || tok.kind == 11u8))
+        if tok.kind != 2u8 && tok.kind != 11u8 && !is_br && !is_ex {
+            let plen: u64 = st.tokens[prev_idx].output.len()
+            if st.output.len() >= plen {
+                st.output = st.output[0..(st.output.len() - plen)].clone()
+            }
+            st.tokens[prev_idx].kind = 6u8
+            st.tokens[prev_idx].value = "*"
+            st.tokens[prev_idx].output = PM_STAR
+            st.output = "${st.output}${PM_STAR}"
+        }
+    }
+    if st.extglobs.len() > 0u64 && tok.kind != 11u8 {
+        let ei: u64 = st.extglobs.len() - 1u64
+        st.extglobs[ei].inner = "${st.extglobs[ei].inner}${tok.value}"
+    }
+    let skip_empty_out: bool = tok.kind == 2u8 && tok.output.is_empty()
+        || tok.kind == 12u8 || tok.kind == 13u8 || tok.kind == 14u8
+        || tok.kind == 15u8 || tok.kind == 16u8
+    if !tok.output.is_empty() {
+        st.output = "${st.output}${tok.output}"
+    } else if !skip_empty_out && !tok.value.is_empty() {
+        st.output = "${st.output}${tok.value}"
+    }
+    if st.tokens[prev_idx].kind == 1u8 && tok.kind == 1u8 {
+        st.tokens[prev_idx].value = "${st.tokens[prev_idx].value}${tok.value}"
+        let add_o: str = if !tok.output.is_empty() { tok.output } else { tok.value }
+        st.tokens[prev_idx].output = "${st.tokens[prev_idx].output}${add_o}"
+        return
+    }
+    st.tokens.push(move tok)
+}
+
+/// Exact port of `picomatch` 2.3.2 `parse` + `compileRe`.
+pub fn picomatch_compile(raw_input: str, opts: PicoOptions) -> PicoMatcher {
+    let never: Rx = rx_compile("[]", opts.nocase)
+    if raw_input.is_empty() {
+        return PicoMatcher { pattern: "", regex: never, negated: false, negated_extglob: false, nocase: opts.nocase }
+    }
+    let inp0: str = pm_replace_shortcut(raw_input)
+
+    // Fastpaths
+    if inp0.starts_with(".") || inp0.starts_with("*") {
+        let fp: str = pm_fastpaths(inp0, opts)
+        if !fp.is_empty() {
+            let pfx: str = if opts.contains { "" } else { "^" }
+            let sfx: str = if opts.contains { "" } else { "$" }
+            let full: str = "${pfx}(?:${fp})${sfx}"
+            return PicoMatcher {
+                pattern: raw_input.clone()
+                regex: rx_compile(full, opts.nocase)
+                negated: false
+                negated_extglob: false
+                nocase: opts.nocase
+            }
+        }
+    }
+
+    let (input, _) = pm_remove_prefix(inp0)
+    if pm_should_use_inner_fastpath(input) {
+        let out_s: str = pm_inner_fastpath(input, opts)
+        let pfx: str = if opts.contains { "" } else { "^" }
+        let sfx: str = if opts.contains { "" } else { "$" }
+        let full: str = "${pfx}(?:${out_s})${sfx}"
+        return PicoMatcher {
+            pattern: raw_input.clone()
+            regex: rx_compile(full, opts.nocase)
+            negated: false
+            negated_extglob: false
+            nocase: opts.nocase
+        }
+    }
+
+    let b: [u8] = input
+    let len: u64 = b.len
+    let nodot: str = if opts.dot { "" } else { PM_NO_DOT }
+    let qmark_no_dot: str = if opts.dot { PM_QMARK } else { PM_QMARK_NO_DOT }
+    let gs_str: str = pm_globstar(opts.dot)
+
+    let init_tokens: Vec<PmTok> = []
+    init_tokens.push(PmTok {
+        kind: 0u8, value: "", output: "", extglob: false, is_star_rep: false,
+        posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+    })
+    let st: PmState = PmState {
+        tokens: init_tokens
+        extglobs: []
+        output: ""
+        braces: 0i32
+    }
+    let brace_stack: Vec<u64> = [] // indices into st.tokens
+    let kind_stack: Vec<u8> = []   // 1=parens, 2=braces, 3=brackets
+
+    let idx: u64 = 0u64
+    let start: u64 = 0u64
+    let negated: bool = false
+    let negated_extglob: bool = false
+    let brackets: i32 = 0i32
+    let parens: i32 = 0i32
+    let quotes: i32 = 0i32
+    let backtrack: bool = false
+
+    while idx < len {
+        let ch: u8 = b[idx]
+        idx += 1u64
+        if ch == 0u8 { continue }
+
+        // Escaped character
+        if ch == '\\' {
+            if idx < len {
+                let nc: u8 = b[idx]
+                if nc == '/' || nc == '.' || nc == ';' {
+                    continue
+                }
+                let val_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+                val_b.push_byte('\\')
+                let run: u64 = 0u64
+                while idx + run < len && b[idx + run] == '\\' { run += 1u64 }
+                if run > 2u64 {
+                    idx += run
+                    if (run % 2u64) != 0u64 { val_b.push_byte('\\') }
+                }
+                if idx < len {
+                    val_b.push_byte(b[idx])
+                    idx += 1u64
+                }
+                let vs: str = val_b.to_str() catch { std.Malformed { .. } => "\\" }
+                if brackets == 0i32 {
+                    pm_push_tok(mut st, PmTok {
+                        kind: 1u8, value: vs.clone(), output: vs, extglob: false, is_star_rep: false,
+                        posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                    })
+                    continue
+                }
+                let pi: u64 = st.tokens.len() - 1u64
+                st.tokens[pi].value = "${st.tokens[pi].value}${vs}"
+                st.tokens[pi].output = st.tokens[pi].value.clone()
+                st.output = "${st.output}${vs}"
+                continue
+            } else {
+                pm_push_tok(mut st, PmTok {
+                    kind: 1u8, value: "\\\\", output: "\\\\", extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                continue
+            }
+        }
+
+        // Inside character class
+        let prev_i: u64 = st.tokens.len() - 1u64
+        if brackets > 0i32 && (ch != ']' || st.tokens[prev_i].value == "[" || st.tokens[prev_i].value == "[^") {
+            if ch == ':' {
+                let pv: str = st.tokens[prev_i].value.clone()
+                if pv.len() > 1u64 && pv[1..pv.len()].contains("[") {
+                    st.tokens[prev_i].posix = true
+                    if pv[1..pv.len()].contains(":") {
+                        let last_lb: u64 = pv.len()
+                        let k: u64 = pv.len()
+                        while k > 0u64 {
+                            k -= 1u64
+                            if pv.byte(k) == '[' { last_lb = k; break }
+                        }
+                        if last_lb + 2u64 <= pv.len() {
+                            let pre: str = pv[0..last_lb]
+                            let pname: str = pv[(last_lb + 2u64)..pv.len()]
+                            let psrc: str = pm_posix_source(pname)
+                            if !psrc.is_empty() {
+                                st.tokens[prev_i].value = "${pre}${psrc}"
+                                st.tokens[prev_i].output = "${pre}${psrc}"
+                                backtrack = true
+                                if idx < len { idx += 1u64 } // consume closing ']'
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            let out_c: str = if (ch == '[' && (idx >= len || b[idx] != ':'))
+                || (ch == '-' && idx < len && b[idx] == ']')
+                || (ch == ']' && (st.tokens[prev_i].value == "[" || st.tokens[prev_i].value == "[^"))
+            {
+                let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+                tb.push_byte('\\'); tb.push_byte(ch)
+                tb.to_str() catch { std.Malformed { .. } => "" }
+            } else if opts.posix && ch == '!' && st.tokens[prev_i].value == "[" {
+                "^"
+            } else {
+                let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+                tb.push_byte(ch)
+                tb.to_str() catch { std.Malformed { .. } => "" }
+            }
+            st.tokens[prev_i].value = "${st.tokens[prev_i].value}${out_c}"
+            st.tokens[prev_i].output = st.tokens[prev_i].value.clone()
+            st.output = "${st.output}${out_c}"
+            continue
+        }
+
+        // Inside quotes
+        if quotes == 1i32 && ch != '"' {
+            let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+            if pm_is_regex_special(ch) { tb.push_byte('\\') }
+            tb.push_byte(ch)
+            let vs: str = tb.to_str() catch { std.Malformed { .. } => "" }
+            st.tokens[prev_i].value = "${st.tokens[prev_i].value}${vs}"
+            st.output = "${st.output}${vs}"
+            continue
+        }
+
+        if ch == '"' {
+            quotes = if quotes == 1i32 { 0i32 } else { 1i32 }
+            continue
+        }
+
+        if ch == '(' {
+            parens += 1i32
+            kind_stack.push(1u8)
+            pm_push_tok(mut st, PmTok {
+                kind: 11u8, value: "(", output: "(", extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == ')' {
+            if st.extglobs.len() > 0u64 && parens == st.extglobs[st.extglobs.len() - 1u64].parens + 1i32 {
+                let ex: PmExt = st.extglobs.pop() catch { std.NotFound { .. } => continue }
+                let close_s: str = ex.close
+                if ex.kind == 1u8 {
+                    let ex_star: str = if ex.inner.len() > 1u64 && ex.inner.contains("/") { gs_str } else { PM_STAR }
+                    let at_end: bool = idx >= len
+                    if !at_end {
+                        let all_rp: bool = true
+                        for k in idx..len {
+                            if b[k] != ')' { all_rp = false; break }
+                        }
+                        if all_rp { at_end = true }
+                    }
+                    if ex_star != PM_STAR || at_end {
+                        close_s = ")$))${ex_star}"
+                    }
+                    if ex.prev_kind == 0u8 {
+                        negated_extglob = true
+                    }
+                }
+                pm_push_tok(mut st, PmTok {
+                    kind: 11u8, value: ")", output: close_s, extglob: true, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                parens -= 1i32
+                let _ = kind_stack.pop() catch { std.NotFound { .. } => 0u8 }
+                continue
+            }
+            let out_p: str = if parens > 0i32 { ")" } else { "\\)" }
+            pm_push_tok(mut st, PmTok {
+                kind: 11u8, value: ")", output: out_p, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            parens -= 1i32
+            if kind_stack.len() > 0u64 { let _ = kind_stack.pop() catch { std.NotFound { .. } => 0u8 } }
+            continue
+        }
+
+        if ch == '[' {
+            let has_close: bool = false
+            for k in idx..len { if b[k] == ']' { has_close = true; break } }
+            let vs: str = if !has_close {
+                "\\["
+            } else {
+                brackets += 1i32
+                kind_stack.push(3u8)
+                "["
+            }
+            pm_push_tok(mut st, PmTok {
+                kind: 8u8, value: vs.clone(), output: vs, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == ']' {
+            if brackets == 0i32 || (st.tokens[prev_i].kind == 8u8 && st.tokens[prev_i].value.len() == 1u64) {
+                pm_push_tok(mut st, PmTok {
+                    kind: 1u8, value: "]", output: "\\]", extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                continue
+            }
+            brackets -= 1i32
+            if kind_stack.len() > 0u64 { let _ = kind_stack.pop() catch { std.NotFound { .. } => 0u8 } }
+            let pv_full: str = st.tokens[prev_i].value.clone()
+            let pv_inner: str = if pv_full.len() > 1u64 { pv_full[1..pv_full.len()] } else { "" }
+            let add_ch: str = if !st.tokens[prev_i].posix && pv_inner.starts_with("^") && !pv_inner.contains("/") {
+                "/]"
+            } else {
+                "]"
+            }
+            st.tokens[prev_i].value = "${pv_full}${add_ch}"
+            st.tokens[prev_i].output = st.tokens[prev_i].value.clone()
+            st.output = "${st.output}${add_ch}"
+            if pm_has_regex_chars(pv_inner) {
+                continue
+            }
+            // Literal brackets unspecified: match either escaped literal or char class
+            let cls_val: str = st.tokens[prev_i].value
+            let escaped: str = pm_escape_regex(cls_val)
+            if st.output.len() >= cls_val.len() {
+                st.output = st.output[0..(st.output.len() - cls_val.len())].clone()
+            }
+            let both: str = "(?:${escaped}|${cls_val})"
+            st.tokens[prev_i].value = both.clone()
+            st.tokens[prev_i].output = both.clone()
+            st.output = "${st.output}${both}"
+            continue
+        }
+
+        if ch == '{' && !opts.nobrace {
+            st.braces += 1i32
+            kind_stack.push(2u8)
+            let oi: u64 = st.output.len()
+            let ti: u64 = st.tokens.len()
+            brace_stack.push(ti)
+            pm_push_tok(mut st, PmTok {
+                kind: 9u8, value: "{", output: "(", extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: oi, tok_idx: ti,
+            })
+            continue
+        }
+
+        if ch == '}' {
+            if opts.nobrace || brace_stack.len() == 0u64 {
+                pm_push_tok(mut st, PmTok {
+                    kind: 1u8, value: "}", output: "}", extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                continue
+            }
+            let bti: u64 = brace_stack.pop() catch { std.NotFound { .. } => 0u64 }
+            let out_s: str = ")"
+            if !st.tokens[bti].comma && !st.tokens[bti].dots {
+                let saved_out: str = st.output[0..st.tokens[bti].out_idx].clone()
+                st.tokens[bti].value = "\\{"
+                st.tokens[bti].output = "\\{"
+                out_s = "\\}"
+                st.output = saved_out
+                for k in bti..st.tokens.len() {
+                    let add_o: str = if !st.tokens[k].output.is_empty() { st.tokens[k].output } else { st.tokens[k].value }
+                    st.output = "${st.output}${add_o}"
+                }
+            }
+            pm_push_tok(mut st, PmTok {
+                kind: 9u8, value: "}", output: out_s, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            st.braces -= 1i32
+            if kind_stack.len() > 0u64 { let _ = kind_stack.pop() catch { std.NotFound { .. } => 0u8 } }
+            continue
+        }
+
+        if ch == '|' {
+            pm_push_tok(mut st, PmTok {
+                kind: 1u8, value: "|", output: "|", extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == ',' {
+            let out_c: str = ","
+            if brace_stack.len() > 0u64 && kind_stack.len() > 0u64 && kind_stack[kind_stack.len() - 1u64] == 2u8 {
+                let bti: u64 = brace_stack[brace_stack.len() - 1u64]
+                st.tokens[bti].comma = true
+                out_c = "|"
+            }
+            pm_push_tok(mut st, PmTok {
+                kind: 10u8, value: ",", output: out_c, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == '/' {
+            if st.tokens[prev_i].kind == 3u8 && (idx - 1u64) == start + 1u64 {
+                start = idx
+                st.output = ""
+                let _ = st.tokens.pop() catch { std.NotFound { .. } => PmTok { kind: 0u8, value: "", output: "", extglob: false, is_star_rep: false, posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64 } }
+                continue
+            }
+            pm_push_tok(mut st, PmTok {
+                kind: 2u8, value: "/", output: PM_SLASH_LIT, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == '.' {
+            if st.braces > 0i32 && st.tokens[prev_i].kind == 3u8 {
+                st.tokens[prev_i].kind = 4u8
+                st.tokens[prev_i].output = "${PM_DOT_LIT}."
+                st.tokens[prev_i].value = ".."
+                if brace_stack.len() > 0u64 {
+                    st.tokens[brace_stack[brace_stack.len() - 1u64]].dots = true
+                }
+                continue
+            }
+            let dk: u8 = if (st.braces + parens) == 0i32 && st.tokens[prev_i].kind != 0u8 && st.tokens[prev_i].kind != 2u8 { 1u8 } else { 3u8 }
+            pm_push_tok(mut st, PmTok {
+                kind: dk, value: ".", output: PM_DOT_LIT, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == '?' {
+            let is_grp: bool = st.tokens[prev_i].value == "("
+            if !is_grp && !opts.noext && idx < len && b[idx] == '(' && (idx + 1u64 >= len || b[idx + 1u64] != '?') {
+                let (ek, eopen, eclose) = pm_ext_open('?')
+                let ob: str = st.output.clone().clone()
+                let ti: u64 = st.tokens.len()
+                let pk: u8 = st.tokens[prev_i].kind
+                let lead_out: str = if ob.is_empty() { PM_ONE_CHAR } else { "" }
+                pm_push_tok(mut st, PmTok {
+                    kind: 14u8, value: "?", output: lead_out, extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                parens += 1i32
+                kind_stack.push(1u8)
+                idx += 1u64
+                pm_push_tok(mut st, PmTok {
+                    kind: 11u8, value: "(", output: eopen.clone(), extglob: true, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                st.extglobs.push(PmExt {
+                    kind: ek, open: eopen, close: eclose, inner: "",
+                    parens: parens - 1i32, prev_kind: pk, out_before: ob, start_idx: idx - 2u64, tok_idx: ti,
+                })
+                continue
+            }
+            let out_q: str = if !opts.dot && (st.tokens[prev_i].kind == 2u8 || st.tokens[prev_i].kind == 0u8) {
+                PM_QMARK_NO_DOT
+            } else {
+                PM_QMARK
+            }
+            pm_push_tok(mut st, PmTok {
+                kind: 5u8, value: "?", output: out_q, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == '!' {
+            if !opts.noext && idx < len && b[idx] == '(' {
+                let nc2: u8 = if idx + 1u64 < len { b[idx + 1u64] } else { 0u8 }
+                if nc2 != '?' || (idx + 2u64 >= len || (b[idx + 2u64] != '!' && b[idx + 2u64] != '=' && b[idx + 2u64] != '<' && b[idx + 2u64] != ':')) {
+                    let (ek, eopen, eclose) = pm_ext_open('!')
+                    let ob: str = st.output.clone().clone()
+                    let ti: u64 = st.tokens.len()
+                    let pk: u8 = st.tokens[prev_i].kind
+                    let lead_out: str = if ob.is_empty() { PM_ONE_CHAR } else { "" }
+                    pm_push_tok(mut st, PmTok {
+                        kind: 15u8, value: "!", output: lead_out, extglob: false, is_star_rep: false,
+                        posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                    })
+                    parens += 1i32
+                    kind_stack.push(1u8)
+                    idx += 1u64
+                    pm_push_tok(mut st, PmTok {
+                        kind: 11u8, value: "(", output: eopen.clone(), extglob: true, is_star_rep: false,
+                        posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                    })
+                    st.extglobs.push(PmExt {
+                        kind: ek, open: eopen, close: eclose, inner: "",
+                        parens: parens - 1i32, prev_kind: pk, out_before: ob, start_idx: idx - 2u64, tok_idx: ti,
+                    })
+                    continue
+                }
+            }
+            if !opts.nonegate && (idx - 1u64) == 0u64 {
+                let cnt: u64 = 1u64
+                while idx < len && b[idx] == '!' && (idx + 1u64 >= len || b[idx + 1u64] != '(' || (idx + 2u64 < len && b[idx + 2u64] == '?')) {
+                    idx += 1u64
+                    start += 1u64
+                    cnt += 1u64
+                }
+                if (cnt % 2u64) == 1u64 {
+                    negated = true
+                    start += 1u64
+                }
+                continue
+            }
+        }
+
+        if ch == '+' {
+            if !opts.noext && idx < len && b[idx] == '(' && (idx + 1u64 >= len || b[idx + 1u64] != '?') {
+                let (ek, eopen, eclose) = pm_ext_open('+')
+                let ob: str = st.output.clone().clone()
+                let ti: u64 = st.tokens.len()
+                let pk: u8 = st.tokens[prev_i].kind
+                let lead_out: str = if ob.is_empty() { PM_ONE_CHAR } else { "" }
+                pm_push_tok(mut st, PmTok {
+                    kind: 13u8, value: "+", output: lead_out, extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                parens += 1i32
+                kind_stack.push(1u8)
+                idx += 1u64
+                pm_push_tok(mut st, PmTok {
+                    kind: 11u8, value: "(", output: eopen.clone(), extglob: true, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                st.extglobs.push(PmExt {
+                    kind: ek, open: eopen, close: eclose, inner: "",
+                    parens: parens - 1i32, prev_kind: pk, out_before: ob, start_idx: idx - 2u64, tok_idx: ti,
+                })
+                continue
+            }
+            let pk2: u8 = st.tokens[prev_i].kind
+            let out_pl: str = if st.tokens[prev_i].value == "(" { PM_PLUS_LIT }
+                else if pk2 == 8u8 || pk2 == 11u8 || pk2 == 9u8 || parens > 0i32 { "+" }
+                else { PM_PLUS_LIT }
+            pm_push_tok(mut st, PmTok {
+                kind: 13u8, value: "+", output: out_pl, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch == '@' {
+            if !opts.noext && idx < len && b[idx] == '(' && (idx + 1u64 >= len || b[idx + 1u64] != '?') {
+                pm_push_tok(mut st, PmTok {
+                    kind: 12u8, value: "@", output: "", extglob: true, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                continue
+            }
+            pm_push_tok(mut st, PmTok {
+                kind: 1u8, value: "@", output: "@", extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        if ch != '*' {
+            let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+            if ch == '$' || ch == '^' {
+                tb.push_byte('\\')
+            }
+            tb.push_byte(ch)
+            while idx < len && pm_is_non_special(b[idx]) {
+                tb.push_byte(b[idx])
+                idx += 1u64
+            }
+            let vs: str = tb.to_str() catch { std.Malformed { .. } => "" }
+            pm_push_tok(mut st, PmTok {
+                kind: 1u8, value: vs.clone(), output: vs, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            continue
+        }
+
+        // Stars
+        if st.tokens[prev_i].kind == 7u8 || st.tokens[prev_i].is_star_rep {
+            st.tokens[prev_i].kind = 6u8
+            st.tokens[prev_i].is_star_rep = true
+            st.tokens[prev_i].value = "${st.tokens[prev_i].value}*"
+            st.tokens[prev_i].output = PM_STAR
+            backtrack = true
+            continue
+        }
+
+        if !opts.noext && idx < len && b[idx] == '(' && (idx + 1u64 >= len || b[idx + 1u64] != '?') {
+            let (ek, eopen, eclose) = pm_ext_open('*')
+            let ob: str = st.output.clone()
+            let ti: u64 = st.tokens.len()
+            let pk: u8 = st.tokens[prev_i].kind
+            let lead_out: str = if ob.is_empty() { PM_ONE_CHAR } else { "" }
+            pm_push_tok(mut st, PmTok {
+                kind: 16u8, value: "*", output: lead_out, extglob: false, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            parens += 1i32
+            kind_stack.push(1u8)
+            idx += 1u64
+            pm_push_tok(mut st, PmTok {
+                kind: 11u8, value: "(", output: eopen.clone(), extglob: true, is_star_rep: false,
+                posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+            })
+            st.extglobs.push(PmExt {
+                kind: ek, open: eopen, close: eclose, inner: "",
+                parens: parens - 1i32, prev_kind: pk, out_before: ob, start_idx: idx - 2u64, tok_idx: ti,
+            })
+            continue
+        }
+
+        if st.tokens[prev_i].kind == 6u8 {
+            if opts.noglobstar { continue }
+            let prior_i: u64 = if prev_i > 0u64 { prev_i - 1u64 } else { 0u64 }
+            let before_i: u64 = if prior_i > 0u64 { prior_i - 1u64 } else { 0u64 }
+            let prior_k: u8 = st.tokens[prior_i].kind
+            let is_start: bool = prior_k == 2u8 || prior_k == 0u8
+            let after_star: bool = prior_i > 0u64 && (st.tokens[before_i].kind == 6u8 || st.tokens[before_i].kind == 7u8)
+            let is_br: bool = st.braces > 0i32 && (prior_k == 10u8 || prior_k == 9u8)
+            let is_ex: bool = st.extglobs.len() > 0u64 && (st.tokens[prior_i].value == "|" || prior_k == 11u8)
+            if !is_start && prior_k != 11u8 && !is_br && !is_ex {
+                pm_push_tok(mut st, PmTok {
+                    kind: 6u8, value: "*", output: "", extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                continue
+            }
+            // Strip consecutive /**/
+            while idx + 3u64 <= len && b[idx] == '/' && b[idx + 1u64] == '*' && b[idx + 2u64] == '*' {
+                if idx + 3u64 < len && b[idx + 3u64] != '/' { break }
+                idx += 3u64
+            }
+            if prior_k == 0u8 && idx >= len {
+                st.tokens[prev_i].kind = 7u8
+                st.tokens[prev_i].value = "**"
+                st.tokens[prev_i].output = gs_str.clone()
+                st.output = gs_str.clone()
+                continue
+            }
+            if prior_k == 2u8 && st.tokens[before_i].kind != 0u8 && !after_star && idx >= len {
+                let drop_len: u64 = st.tokens[prior_i].output.len() + st.tokens[prev_i].output.len()
+                if st.output.len() >= drop_len {
+                    st.output = st.output[0..(st.output.len() - drop_len)].clone()
+                }
+                st.tokens[prior_i].output = "(?:${st.tokens[prior_i].output}"
+                st.tokens[prev_i].kind = 7u8
+                st.tokens[prev_i].output = "${gs_str}${if opts.strict_slashes { ")" } else { "|$)" }}"
+                st.tokens[prev_i].value = "**"
+                st.output = "${st.output}${st.tokens[prior_i].output}${st.tokens[prev_i].output}"
+                continue
+            }
+            if prior_k == 2u8 && st.tokens[before_i].kind != 0u8 && idx < len && b[idx] == '/' {
+                let end_s: str = if idx + 1u64 < len { "|$" } else { "" }
+                let drop_len: u64 = st.tokens[prior_i].output.len() + st.tokens[prev_i].output.len()
+                if st.output.len() >= drop_len {
+                    st.output = st.output[0..(st.output.len() - drop_len)].clone()
+                }
+                st.tokens[prior_i].output = "(?:${st.tokens[prior_i].output}"
+                st.tokens[prev_i].kind = 7u8
+                st.tokens[prev_i].output = "${gs_str}${PM_SLASH_LIT}|${PM_SLASH_LIT}${end_s})"
+                st.tokens[prev_i].value = "**"
+                st.output = "${st.output}${st.tokens[prior_i].output}${st.tokens[prev_i].output}"
+                idx += 1u64
+                pm_push_tok(mut st, PmTok {
+                    kind: 2u8, value: "/", output: "", extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                continue
+            }
+            if prior_k == 0u8 && idx < len && b[idx] == '/' {
+                st.tokens[prev_i].kind = 7u8
+                st.tokens[prev_i].value = "**"
+                st.tokens[prev_i].output = "(?:^|${PM_SLASH_LIT}|${gs_str}${PM_SLASH_LIT})"
+                st.output = st.tokens[prev_i].output.clone()
+                idx += 1u64
+                pm_push_tok(mut st, PmTok {
+                    kind: 2u8, value: "/", output: "", extglob: false, is_star_rep: false,
+                    posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+                })
+                continue
+            }
+            let drop_p: u64 = st.tokens[prev_i].output.len()
+            if st.output.len() >= drop_p {
+                st.output = st.output[0..(st.output.len() - drop_p)].clone()
+            }
+            st.tokens[prev_i].kind = 7u8
+            st.tokens[prev_i].output = gs_str.clone()
+            st.tokens[prev_i].value = "**"
+            st.output = "${st.output}${gs_str}"
+            continue
+        }
+
+        // Single star
+        let tok_out: str = PM_STAR
+        if (idx - 1u64) == start || st.tokens[prev_i].kind == 2u8 || st.tokens[prev_i].kind == 3u8 {
+            let pfx_s: str = if st.tokens[prev_i].kind == 3u8 { PM_NO_DOT_SLASH }
+                else if opts.dot { PM_NO_DOTS_SLASH }
+                else { nodot }
+            if idx >= len || b[idx] != '*' {
+                tok_out = "${pfx_s}${PM_ONE_CHAR}${PM_STAR}"
+            } else {
+                tok_out = "${pfx_s}${tok_out}"
+            }
+        }
+        pm_push_tok(mut st, PmTok {
+            kind: 6u8, value: "*", output: tok_out, extglob: false, is_star_rep: false,
+            posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+        })
+    }
+
+    while brackets > 0i32 {
+        st.output = pm_escape_last(st.output, '[')
+        brackets -= 1i32
+    }
+    while parens > 0i32 {
+        st.output = pm_escape_last(st.output, '(')
+        parens -= 1i32
+    }
+    while st.braces > 0i32 {
+        st.output = pm_escape_last(st.output, '{')
+        st.braces -= 1i32
+    }
+
+    let last_k: u8 = st.tokens[st.tokens.len() - 1u64].kind
+    if !opts.strict_slashes && (last_k == 6u8 || last_k == 8u8) {
+        pm_push_tok(mut st, PmTok {
+            kind: 17u8, value: "", output: "${PM_SLASH_LIT}?", extglob: false, is_star_rep: false,
+            posix: false, comma: false, dots: false, out_idx: 0u64, tok_idx: 0u64,
+        })
+    }
+
+    if backtrack {
+        let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.output.len() + 16u64)
+        for k in 0u64..st.tokens.len() {
+            let sk: bool = (st.tokens[k].kind == 2u8 && st.tokens[k].output.is_empty())
+                || st.tokens[k].kind == 12u8 || st.tokens[k].kind == 13u8 || st.tokens[k].kind == 14u8
+                || st.tokens[k].kind == 15u8 || st.tokens[k].kind == 16u8
+            if !st.tokens[k].output.is_empty() {
+                rb.push_str(st.tokens[k].output)
+            } else if !sk {
+                rb.push_str(st.tokens[k].value)
+            }
+        }
+        st.output = rb.to_str() catch { std.Malformed { .. } => "" }
+    }
+
+    let pfx: str = if opts.contains { "" } else { "^" }
+    let sfx: str = if opts.contains { "" } else { "$" }
+    let full: str = "${pfx}(?:${st.output})${sfx}"
+    if negated {
+        full = "^(?!${full}).*$"
+    }
+    PicoMatcher {
+        pattern: raw_input.clone()
+        regex: rx_compile(full, opts.nocase)
+        negated
+        negated_extglob
+        nocase: opts.nocase
+    }
+}
+
+pub fn PicoMatcher.is_match(m: view PicoMatcher, input: str) -> bool fails { RxLimitError } {
+    if input.is_empty() { return false }
+    rx_test(m.regex, input)?
+}
+
+priv const PM_MAX_BRACE_EXPAND: u64 = 131072u64
+priv const PM_MAX_BRACE_DEPTH: u32 = 256u32
+
+priv fn brace_count_range(b: [u8], start: u64, end: u64, max_results: u64, depth: u32) -> u64 {
+    if depth > PM_MAX_BRACE_DEPTH {
+        return max_results + 1u64
+    }
+    let total: u64 = 1u64
+    let i: u64 = start
+    while i < end {
+        if b[i] == '\\' {
+            i += 2u64
+            continue
+        }
+        if b[i] == '{' {
+            let d: i32 = 1i32
+            let commas: Vec<u64> = []
+            let j: u64 = i + 1u64
+            while j < end && d > 0i32 {
+                if b[j] == '\\' {
+                    j += 2u64
+                    continue
+                }
+                if b[j] == '{' {
+                    d += 1i32
+                } else if b[j] == '}' {
+                    d -= 1i32
+                    if d == 0i32 { break }
+                } else if b[j] == ',' && d == 1i32 {
+                    commas.push(j)
+                }
+                j += 1u64
+            }
+            if d == 0i32 && j < end {
+                let group_cnt: u64 = 0u64
+                if commas.len() > 0u64 {
+                    let alt_s: u64 = i + 1u64
+                    for ci in 0u64..commas.len() {
+                        let cpos: u64 = commas[ci]
+                        let sub: u64 = brace_count_range(b, alt_s, cpos, max_results, depth + 1u32)
+                        if sub > max_results || group_cnt > max_results - sub {
+                            return max_results + 1u64
+                        }
+                        group_cnt += sub
+                        alt_s = cpos + 1u64
+                    }
+                    let last_sub: u64 = brace_count_range(b, alt_s, j, max_results, depth + 1u32)
+                    if last_sub > max_results || group_cnt > max_results - last_sub {
+                        return max_results + 1u64
+                    }
+                    group_cnt += last_sub
+                } else {
+                    group_cnt = brace_count_range(b, i + 1u64, j, max_results, depth + 1u32)
+                    if group_cnt > max_results {
+                        return max_results + 1u64
+                    }
+                }
+                if group_cnt > 0u64 && total > max_results / group_cnt {
+                    return max_results + 1u64
+                }
+                total = total * group_cnt
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Fast O(n) check whether brace expansion of `pattern` (including nested braces)
+/// would produce more than `max_results`.
+pub fn brace_expansion_exceeds_limit(pattern: str, max_results: u64) -> bool {
+    if !pattern.contains(",") { return false }
+    let b: [u8] = pattern
+    brace_count_range(b, 0u64, b.len, max_results, 0u32) > max_results
+}
+
+/// Expands brace alternatives like `a/{b,c}/*.{js,ts}` (matching `braces` + `fast-glob`
+/// `expandBraceExpansion`: `expand: true, nodupes: true, keepEscaping: true`, sorted by length,
+/// dropping empty strings). Raises `RxLimitError` if expansion exceeds `PM_MAX_BRACE_EXPAND`.
+pub fn expand_brace_expansion(pattern: str) -> Vec<str> fails { RxLimitError } {
+    if brace_expansion_exceeds_limit(pattern, PM_MAX_BRACE_EXPAND) {
+        fail RxLimitError { msg: "pattern expands to too many brace alternatives (> 131,072)" }
+    }
+    let raw: Vec<str> = brace_expand_rec(pattern)
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for s in raw {
+        if !s.is_empty() && !seen.contains(s) {
+            seen.insert(s.clone())
+            out.push(s.clone())
+        }
+    }
+    out.sort_by { a, b => a.len().cmp(b.len()) }
+    move out
+}
+
+priv fn brace_expand_rec(pat: str) -> Vec<str> {
+    let b: [u8] = pat
+    let open_pos: u64 = b.len
+    let close_pos: u64 = b.len
+    let depth: i32 = 0i32
+    let has_comma: bool = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        if c == '{' {
+            if depth == 0i32 {
+                open_pos = i
+                has_comma = false
+            }
+            depth += 1i32
+        } else if c == ',' && depth == 1i32 {
+            has_comma = true
+        } else if c == '}' && depth > 0i32 {
+            depth -= 1i32
+            if depth == 0i32 {
+                close_pos = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    if open_pos >= close_pos || close_pos >= b.len {
+        let res: Vec<str> = []
+        res.push(pat.clone())
+        return res
+    }
+    let pre: str = pat[0..open_pos]
+    let inner: str = pat[(open_pos + 1u64)..close_pos]
+    let suf: str = pat[(close_pos + 1u64)..b.len].clone()
+    if !has_comma {
+        // Check numeric range {m..n} or keep literal
+        let rest_expanded: Vec<str> = brace_expand_rec(suf)
+        let out: Vec<str> = []
+        for r in rest_expanded {
+            out.push("${pre}{${inner}}${r}")
+        }
+        return out
+    }
+    // Split inner on top-level commas
+    let ib: [u8] = inner
+    let alts: Vec<str> = []
+    let d: i32 = 0i32
+    let s0: u64 = 0u64
+    let j: u64 = 0u64
+    while j < ib.len {
+        let c: u8 = ib[j]
+        if c == '\\' { j += 2u64; continue }
+        if c == '{' { d += 1i32 }
+        else if c == '}' && d > 0i32 { d -= 1i32 }
+        else if c == ',' && d == 0i32 {
+            alts.push(inner[s0..j].clone())
+            s0 = j + 1u64
+        }
+        j += 1u64
+    }
+    alts.push(inner[s0..ib.len].clone())
+    let out: Vec<str> = []
+    for alt in alts {
+        let combined: str = "${pre}${alt}${suf}"
+        let sub: Vec<str> = brace_expand_rec(combined)
+        for s in sub { out.push(s.clone()) }
+    }
+    move out
+}

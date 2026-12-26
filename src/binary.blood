@@ -1,0 +1,339 @@
+/// Binary detection, BOM handling, UTF-8 validation, JS-compatible `.trim()`, and UTF-16 counting.
+/// Ports Repomix 1.19.0's `readRawFile`, `is-binary-path` (`binary-extensions`), and `isbinaryfile`.
+namespace bloodmix
+
+/// Repomix default `input.maxFileSize`: 50 MiB.
+pub const MAX_FILE_SIZE: u64 = 52_428_800u64
+
+/// Builds the exact lowercase binary extension set from `binary-extensions` (MIT).
+/// Matches Node's `is-binary-path`: `extensions.has(path.extname(filePath).slice(1).toLowerCase())`.
+/// Note: `DS_Store` in `binary-extensions.json` is uppercase, so `.toLowerCase()` never matches it
+/// in `is-binary-path`; we omit it to stay byte-identical with Repomix 1.19.0.
+pub fn binary_ext_set() -> Set<str> {
+    let s: Set<str> = Set.new()
+    let exts: [str; 270] = [
+        "3dm", "3ds", "3g2", "3gp", "7z", "a", "aac", "adp", "afdesign", "afphoto",
+        "afpub", "ai", "aif", "aiff", "alz", "ape", "apk", "appimage", "ar", "arj",
+        "asf", "au", "avi", "bak", "baml", "bh", "bin", "bk", "bmp", "btif",
+        "bz2", "bzip2", "cab", "caf", "cgm", "class", "cmx", "cpio", "cr2", "cr3",
+        "cur", "dat", "dcm", "dds", "deb", "dex", "djvu", "dll", "dmg", "dng",
+        "doc", "docm", "docx", "dot", "dotm", "dra", "dsk", "dts", "dtshd", "dvb",
+        "dwg", "dxf", "dylib", "ecelp4800", "ecelp7470", "ecelp9600", "egg", "eol", "eot", "epub",
+        "exe", "f4v", "fbs", "fh", "fla", "flac", "flatpak", "fli", "flv", "fpx",
+        "fst", "fvt", "g3", "gh", "gif", "graffle", "gz", "gzip", "h261", "h263",
+        "h264", "icns", "ico", "ief", "img", "ipa", "iso", "jar", "jpeg", "jpg",
+        "jpgv", "jpm", "jxr", "key", "ktx", "lha", "lib", "lvp", "lz", "lzh",
+        "lzma", "lzo", "m3u", "m4a", "m4v", "mar", "mdi", "mht", "mid", "midi",
+        "mj2", "mka", "mkv", "mmr", "mng", "mobi", "mov", "movie", "mp3", "mp4",
+        "mp4a", "mpeg", "mpg", "mpga", "msi", "msp", "mxu", "nef", "npx", "numbers",
+        "nupkg", "o", "odp", "ods", "odt", "oga", "ogg", "ogv", "otf", "ott",
+        "p12", "pages", "pbm", "pcx", "pdb", "pdf", "pea", "pfx", "pgm", "pic",
+        "png", "pnm", "pot", "potm", "potx", "ppa", "ppam", "ppm", "pps", "ppsm",
+        "ppsx", "ppt", "pptm", "pptx", "psd", "pya", "pyc", "pyo", "pyv", "qt",
+        "rar", "ras", "raw", "resources", "rgb", "rip", "rlc", "rmf", "rmvb", "rpm",
+        "rtf", "rz", "s3m", "s7z", "scpt", "sgi", "shar", "snap", "sil", "sketch",
+        "slk", "smv", "snk", "so", "sqlite", "sqlite3", "stl", "suo", "sub", "swf",
+        "tar", "tbz", "tbz2", "tga", "tgz", "thmx", "tif", "tiff", "tlz", "ttc",
+        "ttf", "txz", "udf", "uvh", "uvi", "uvm", "uvp", "uvs", "uvu", "viv",
+        "vob", "war", "wasm", "wav", "wax", "wbmp", "wdp", "weba", "webm", "webp",
+        "whl", "wim", "wm", "wma", "wmv", "wmx", "woff", "woff2", "wrm", "wvx",
+        "xbm", "xif", "xla", "xlam", "xls", "xlsb", "xlsm", "xlsx", "xlt", "xltm",
+        "xltx", "xm", "xmind", "xpi", "xpm", "xwd", "xz", "z", "zip", "zipx",
+    ]
+    for e in exts {
+        s.insert(e.clone())
+    }
+    move s
+}
+
+/// Extracts Node `path.extname(p).slice(1).toLowerCase()` (POSIX semantics).
+/// Returns `""` for dotfiles like `.gitignore`, trailing dots, or extensionless names.
+pub fn ext_lower(p: str) -> str {
+    let b: [u8] = p
+    let n: u64 = b.len
+    let start_dot: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = b[i]
+        if c == '/' {
+            break
+        }
+        if c == '.' {
+            start_dot = i
+            break
+        }
+    }
+    if start_dot == n {
+        return ""
+    }
+    // Check if dot is the very first character of the basename (e.g. `.gitignore`)
+    if start_dot == 0u64 || b[start_dot - 1u64] == '/' {
+        return ""
+    }
+    let ext_start: u64 = start_dot + 1u64
+    if ext_start >= n {
+        return ""
+    }
+    let ext_slice: str = p[ext_start..n].clone()
+    std.text.ascii_lower_str(ext_slice)
+}
+
+pub fn is_binary_path(p: str, exts: Set<str>) -> bool {
+    let ext: str = ext_lower(p)
+    if ext.is_empty() {
+        return false
+    }
+    exts.contains(ext)
+}
+
+/// Matches Repomix's `hasTextBom`.
+pub fn has_text_bom(b: [u8]) -> bool {
+    let n: u64 = b.len
+    if n >= 3u64 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 {
+        return true
+    }
+    if n >= 4u64 && b[0] == 0x00u8 && b[1] == 0x00u8 && b[2] == 0xFEu8 && b[3] == 0xFFu8 {
+        return true
+    }
+    if n >= 4u64 && b[0] == 0xFFu8 && b[1] == 0xFEu8 && b[2] == 0x00u8 && b[3] == 0x00u8 {
+        return true
+    }
+    if n >= 4u64 && b[0] == 0x84u8 && b[1] == 0x31u8 && b[2] == 0x95u8 && b[3] == 0x33u8 {
+        return true
+    }
+    if n >= 2u64 && b[0] == 0xFEu8 && b[1] == 0xFFu8 {
+        return true
+    }
+    if n >= 2u64 && b[0] == 0xFFu8 && b[1] == 0xFEu8 {
+        return true
+    }
+    false
+}
+
+/// Fast null-byte check using 8-byte SWAR scan.
+@overflow(wrap)
+pub fn has_zero_byte(b: [u8]) -> bool {
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    let ones: u64 = 0x0101_0101_0101_0101u64
+    let highs: u64 = 0x8080_8080_8080_8080u64
+    while i + 8u64 <= n {
+        let w: u64 = std.bytes.load_u64_le(b, i)
+        if ((w - ones) & (~w) & highs) != 0u64 {
+            return true
+        }
+        i += 8u64
+    }
+    while i < n {
+        if b[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Strict UTF-8 validation matching `new TextDecoder('utf-8', { fatal: true })`.
+pub fn is_valid_utf8(b: [u8]) -> bool {
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < 0x80u8 {
+            i += 1u64
+        } else if c >= 0xC2u8 && c <= 0xDFu8 {
+            if i + 1u64 >= n { return false }
+            let c1: u8 = b[i + 1u64]
+            if (c1 & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if c >= 0xE0u8 && c <= 0xEFu8 {
+            if i + 2u64 >= n { return false }
+            let c1: u8 = b[i + 1u64]
+            let c2: u8 = b[i + 2u64]
+            if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 { return false }
+            if c == 0xE0u8 && c1 < 0xA0u8 { return false }
+            if c == 0xEDu8 && c1 >= 0xA0u8 { return false }
+            i += 3u64
+        } else if c >= 0xF0u8 && c <= 0xF4u8 {
+            if i + 3u64 >= n { return false }
+            let c1: u8 = b[i + 1u64]
+            let c2: u8 = b[i + 2u64]
+            let c3: u8 = b[i + 3u64]
+            if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 || (c3 & 0xC0u8) != 0x80u8 { return false }
+            if c == 0xF0u8 && c1 < 0x90u8 { return false }
+            if c == 0xF4u8 && c1 >= 0x90u8 { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if a byte buffer is binary by content using `isbinaryfile` 512-byte heuristic.
+pub fn is_binary_content_512(b: [u8]) -> bool {
+    let n: u64 = b.len
+    if n == 0u64 {
+        return false
+    }
+    if has_text_bom(b) {
+        return false
+    }
+    if n >= 5u64 && b[0] == '%' && b[1] == 'P' && b[2] == 'D' && b[3] == 'F' && b[4] == '-' {
+        return true
+    }
+    let total: u64 = if n < 515u64 { n } else { 515u64 }
+    let scan: u64 = if total < 512u64 { total } else { 512u64 }
+    let suspicious: u64 = 0u64
+    let i: u64 = 0u64
+    while i < scan {
+        let c: u8 = b[i]
+        if c == 0u8 {
+            return true
+        }
+        if (c < 7u8 || c > 14u8) && (c < 32u8 || c > 127u8) {
+            if c >= 0xC0u8 && c <= 0xDFu8 && i + 1u64 < total {
+                if b[i + 1u64] >= 0x80u8 && b[i + 1u64] <= 0xBFu8 {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+            } else if c >= 0xE0u8 && c <= 0xEFu8 && i + 2u64 < total {
+                let c1: u8 = b[i + 1u64]
+                let c2: u8 = b[i + 2u64]
+                if c1 >= 0x80u8 && c1 <= 0xBFu8 && c2 >= 0x80u8 && c2 <= 0xBFu8 {
+                    i += 3u64
+                    continue
+                }
+                i += 1u64
+            } else if c >= 0xF0u8 && c <= 0xF7u8 && i + 3u64 < total {
+                let c1: u8 = b[i + 1u64]
+                let c2: u8 = b[i + 2u64]
+                let c3: u8 = b[i + 3u64]
+                if c1 >= 0x80u8 && c1 <= 0xBFu8 && c2 >= 0x80u8 && c2 <= 0xBFu8 && c3 >= 0x80u8 && c3 <= 0xBFu8 {
+                    i += 4u64
+                    continue
+                }
+                i += 1u64
+            }
+            suspicious += 1u64
+            if i >= 32u64 && (suspicious * 100u64) > (scan * 10u64) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    (suspicious * 100u64) > (scan * 10u64)
+}
+
+/// Checks if a Unicode scalar value is trimmed by JavaScript `String.prototype.trim()`.
+priv fn is_js_ws(cp: u32) -> bool {
+    if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x0Du32 {
+        return true
+    }
+    if cp == 0xA0u32 || cp == 0xFEFFu32 || cp == 0x1680u32 || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+    {
+        return true
+    }
+    cp >= 0x2000u32 && cp <= 0x200Au32
+}
+
+/// Computes `(start, end)` byte bounds inside valid UTF-8 `b` after stripping a leading UTF-8 BOM
+/// and applying JS-compatible `String.prototype.trim()`.
+pub fn bom_strip_and_trim_bounds(b: [u8]) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    if end >= 3u64 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 {
+        start = 3u64
+    }
+    // Trim start
+    while start < end {
+        let c: u8 = b[start]
+        if c < 0x80u8 {
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Bu8 || c == 0x0Cu8 {
+                start += 1u64
+                continue
+            }
+            break
+        }
+        let (cp, step) = decode_utf8_at(b, start)
+        if is_js_ws(cp) {
+            start += step
+            continue
+        }
+        break
+    }
+    // Trim end
+    while end > start {
+        let c: u8 = b[end - 1u64]
+        if c < 0x80u8 {
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Bu8 || c == 0x0Cu8 {
+                end -= 1u64
+                continue
+            }
+            break
+        }
+        let cp_start: u64 = end - 1u64
+        while cp_start > start && (b[cp_start] & 0xC0u8) == 0x80u8 {
+            cp_start -= 1u64
+        }
+        let (cp, _) = decode_utf8_at(b, cp_start)
+        if is_js_ws(cp) {
+            end = cp_start
+            continue
+        }
+        break
+    }
+    (start, end)
+}
+
+priv fn decode_utf8_at(b: [u8], i: u64) -> (u32, u64) {
+    let c: u8 = b[i]
+    if c < 0x80u8 {
+        return (c.to_u32(), 1u64)
+    }
+    if c < 0xE0u8 && i + 1u64 < b.len {
+        let cp: u32 = ((c & 0x1Fu8).to_u32() << 6u32) | (b[i + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if c < 0xF0u8 && i + 2u64 < b.len {
+        let cp: u32 = ((c & 0x0Fu8).to_u32() << 12u32)
+            | ((b[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[i + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if i + 3u64 < b.len {
+        let cp: u32 = ((c & 0x07u8).to_u32() << 18u32)
+            | ((b[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((b[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[i + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+/// Counts JavaScript UTF-16 code units in valid UTF-8 bytes (matches Repomix `Total Chars`).
+pub fn utf16_len(b: [u8]) -> u64 {
+    let units: u64 = 0u64
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < 0x80u8 {
+            units += 1u64
+            i += 1u64
+        } else if c < 0xE0u8 {
+            units += 1u64
+            i += 2u64
+        } else if c < 0xF0u8 {
+            units += 1u64
+            i += 3u64
+        } else {
+            units += 2u64
+            i += 4u64
+        }
+    }
+    units
+}

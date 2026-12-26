@@ -1,0 +1,1227 @@
+/// Exact port of Repomix 1.19.0 `fileSearch.js`, `globby 16.2.4` (`ignore.js`, `utilities.js`,
+/// `index.js`), `fast-glob 3.3.3` pattern/filter rules, and deferred `minimatch` filtering
+/// (MIT License).
+namespace bloodmix
+
+/// Exact 84-entry `defaultIgnoreList` from Repomix 1.19.0 (`lib/config/defaultIgnore.js`).
+pub fn repomix_default_ignore_list() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(88u64)
+    out.push(".git/**")
+    out.push(".hg/**")
+    out.push(".hgignore")
+    out.push(".svn/**")
+    out.push("**/node_modules/**")
+    out.push("**/bower_components/**")
+    out.push("**/jspm_packages/**")
+    out.push("vendor/**")
+    out.push("**/.bundle/**")
+    out.push("**/.gradle/**")
+    out.push("target/**")
+    out.push("logs/**")
+    out.push("**/*.log")
+    out.push("**/npm-debug.log*")
+    out.push("**/yarn-debug.log*")
+    out.push("**/yarn-error.log*")
+    out.push("pids/**")
+    out.push("*.pid")
+    out.push("*.seed")
+    out.push("*.pid.lock")
+    out.push("lib-cov/**")
+    out.push("coverage/**")
+    out.push(".nyc_output/**")
+    out.push(".grunt/**")
+    out.push(".lock-wscript")
+    out.push("build/Release/**")
+    out.push("typings/**")
+    out.push("**/.npm/**")
+    out.push(".eslintcache")
+    out.push(".rollup.cache/**")
+    out.push(".webpack.cache/**")
+    out.push(".parcel-cache/**")
+    out.push(".sass-cache/**")
+    out.push("*.cache")
+    out.push(".node_repl_history")
+    out.push("*.tgz")
+    out.push("**/.yarn/**")
+    out.push("**/.yarn-integrity")
+    out.push(".env")
+    out.push(".next/**")
+    out.push(".nuxt/**")
+    out.push(".vuepress/dist/**")
+    out.push(".serverless/**")
+    out.push(".fusebox/**")
+    out.push(".dynamodb/**")
+    out.push("dist/**")
+    out.push("**/.DS_Store")
+    out.push("**/Thumbs.db")
+    out.push(".idea/**")
+    out.push(".vscode/**")
+    out.push("**/*.swp")
+    out.push("**/*.swo")
+    out.push("**/*.swn")
+    out.push("**/*.bak")
+    out.push("build/**")
+    out.push("out/**")
+    out.push("tmp/**")
+    out.push("temp/**")
+    out.push("**/repomix-output.*")
+    out.push("**/repopack-output.*")
+    out.push("**/package-lock.json")
+    out.push("**/yarn-error.log")
+    out.push("**/yarn.lock")
+    out.push("**/pnpm-lock.yaml")
+    out.push("**/bun.lockb")
+    out.push("**/bun.lock")
+    out.push("**/__pycache__/**")
+    out.push("**/*.py[cod]")
+    out.push("**/venv/**")
+    out.push("**/.venv/**")
+    out.push("**/.pytest_cache/**")
+    out.push("**/.mypy_cache/**")
+    out.push("**/.ipynb_checkpoints/**")
+    out.push("**/Pipfile.lock")
+    out.push("**/poetry.lock")
+    out.push("**/uv.lock")
+    out.push("**/Cargo.lock")
+    out.push("**/Cargo.toml.orig")
+    out.push("**/target/**")
+    out.push("**/*.rs.bk")
+    out.push("**/composer.lock")
+    out.push("**/Gemfile.lock")
+    out.push("**/go.sum")
+    out.push("**/mix.lock")
+    out.push("**/stack.yaml.lock")
+    out.push("**/cabal.project.freeze")
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Repomix `fileSearch.js` helpers
+// ---------------------------------------------------------------------------
+
+pub fn fs_is_negated_ignore_pattern(pattern: str) -> bool {
+    pattern.starts_with("!") && (pattern.len() < 2u64 || pattern.byte(1u64) != '(')
+}
+
+pub fn fs_escape_glob_pattern(pattern: str) -> str {
+    let b: [u8] = pattern
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len + 8u64)
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '(' || c == ')' || c == '[' || c == ']' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => pattern.clone() }
+}
+
+pub fn fs_normalize_glob_pattern(pattern: str) -> str {
+    if pattern.ends_with("/") && !pattern.ends_with("**/") {
+        return pattern[0..(pattern.len() - 1u64)].clone()
+    }
+    if pattern.starts_with("**/") && !pattern.contains("/**") {
+        return "${pattern}/**"
+    }
+    pattern.clone()
+}
+
+pub fn fs_expand_ignore_pattern(pattern: str) -> Vec<str> {
+    let normalized: str = fs_normalize_glob_pattern(pattern)
+    let b: [u8] = pattern
+    let last_slash: i64 = -1i64
+    for i in 0u64..b.len {
+        if b[i] == '/' { last_slash = i.to_i64() }
+    }
+    let seg_start: u64 = (last_slash + 1i64).to_u64()
+    let last_seg: str = pattern[seg_start..b.len]
+    let has_meta: bool = last_seg.contains("*") || last_seg.contains("?")
+        || last_seg.contains("[") || last_seg.contains("{")
+    let out: Vec<str> = []
+    if normalized == "${pattern}/**" && has_meta {
+        out.push(pattern.clone())
+        out.push(normalized)
+    } else {
+        out.push(normalized)
+    }
+    move out
+}
+
+pub fn fs_strip_trailing_slashes(pattern: str) -> str {
+    let end: u64 = pattern.len()
+    while end > 0u64 && pattern.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    pattern[0..end].clone()
+}
+
+pub fn fs_is_ignore_control_file(file_path: str) -> bool {
+    let bn: str = basename_of(file_path)
+    bn == ".gitignore" || bn == ".ignore" || bn == ".repomixignore"
+}
+
+pub fn fs_is_ignore_control_file_pattern(pattern: str) -> bool {
+    let norm: str = fs_strip_trailing_slashes(pattern)
+    if norm.starts_with("!") { return false }
+    fs_is_ignore_control_file(norm)
+}
+
+pub fn fs_git_exclude_pattern_to_glob(pattern: str) -> str {
+    if pattern.starts_with("/") {
+        return pattern[1..pattern.len()].clone()
+    }
+    let name: str = if pattern.ends_with("/") {
+        pattern[0..(pattern.len() - 1u64)]
+    } else {
+        pattern
+    }
+    if name.contains("/") {
+        pattern.clone()
+    } else {
+        "**/${pattern}"
+    }
+}
+
+pub fn fs_remove_duplicate_slashes(pattern: str) -> str {
+    let b: [u8] = pattern
+    if b.len < 2u64 { return pattern.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    out.push_byte(b[0])
+    let i: u64 = 1u64
+    while i < b.len {
+        if b[i] == '/' && b[i - 1u64] == '/' {
+            i += 1u64
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => pattern.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// `globby` 16.2.4 `ignore.js` & `utilities.js`
+// ---------------------------------------------------------------------------
+
+pub struct RawIgnoreRule {
+    pub pattern: str
+    pub rel_dir: str
+}
+
+/// Normalizes a raw ignore-file line matching `globby/ignore.js` `normalizeIgnoreFileLine`.
+pub fn gl_normalize_ignore_line(raw_line: str) -> str {
+    let line: str = raw_line.clone()
+    if line.len() >= 3u64 && line.byte(0u64) == 0xefu8 && line.byte(1u64) == 0xbbu8 && line.byte(2u64) == 0xbfu8 {
+        line = line[3..line.len()].clone()
+    }
+    let b: [u8] = line
+    let ws: u64 = b.len
+    while ws > 0u64 {
+        let c: u8 = b[ws - 1u64]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0bu8 || c == 0x0cu8 {
+            ws -= 1u64
+        } else {
+            break
+        }
+    }
+    if ws == b.len {
+        return line.clone()
+    }
+    let bs: u64 = 0u64
+    while bs < ws && b[ws - 1u64 - bs] == '\\' {
+        bs += 1u64
+    }
+    if (bs % 2u64) == 1u64 {
+        let pfx: str = line[0..ws]
+        "${pfx} "
+    } else {
+        line[0..ws].clone()
+    }
+}
+
+pub fn gl_read_ignore_file_lines(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s: str = content
+    let lines: Vec<str> = s.split("\n")
+    for raw in lines {
+        let r: str = if raw.ends_with("\r") { raw[0..(raw.len() - 1u64)].clone() } else { raw.clone() }
+        let norm: str = gl_normalize_ignore_line(r)
+        if !norm.is_empty() && !norm.starts_with("#") {
+            out.push(norm)
+        }
+    }
+    move out
+}
+
+priv fn posix_join_clean(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    let raw: str = if a.ends_with("/") { "${a}${b}" } else { "${a}/${b}" }
+    // Collapse duplicate slashes & normalize '.' / '..' like node path.posix.join
+    let rb: [u8] = raw
+    let parts: Vec<str> = []
+    let s0: u64 = 0u64
+    let is_abs: bool = rb.len > 0u64 && rb[0] == '/'
+    for i in 0u64..(rb.len + 1u64) {
+        if i == rb.len || rb[i] == '/' {
+            if i > s0 {
+                let seg: str = raw[s0..i]
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                        let _ = parts.pop() catch { std.NotFound { .. } => "" }
+                    } else if !is_abs {
+                        parts.push("..")
+                    }
+                } else {
+                    parts.push(seg.clone())
+                }
+            }
+            s0 = i + 1u64
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    if is_abs { out.push_byte('/') }
+    for k in 0u64..parts.len() {
+        if k > 0u64 { out.push_byte('/') }
+        out.push_str(parts[k])
+    }
+    if raw.ends_with("/") && out.len() > 0u64 && !raw.ends_with("./") {
+        let s_tmp: str = out.to_str() catch { std.Malformed { .. } => "" }
+        if !s_tmp.ends_with("/") { out.push_byte('/') }
+    } else if raw.ends_with("/") && out.len() == 0u64 {
+        out.push_byte('/')
+    }
+    let res: str = out.to_str() catch { std.Malformed { .. } => "" }
+    if res.is_empty() { "." } else { res }
+}
+
+/// Exact port of `globby/ignore.js` `applyBaseToPattern`.
+pub fn gl_apply_base_to_pattern(pattern: str, base: str) -> str {
+    if base.is_empty() {
+        return pattern.clone()
+    }
+    let is_neg: bool = pattern.starts_with("!")
+    let clean: str = if is_neg { pattern[1..pattern.len()].clone() } else { pattern.clone() }
+    let cb: [u8] = clean
+    let slash_idx: i64 = -1i64
+    for i in 0u64..cb.len {
+        if cb[i] == '/' { slash_idx = i.to_i64(); break }
+    }
+    let has_non_trailing_slash: bool = slash_idx != -1i64 && slash_idx.to_u64() != (cb.len - 1u64)
+    let result: str = if !has_non_trailing_slash {
+        let t: str = posix_join_clean(base, "**")
+        posix_join_clean(t, clean)
+    } else if clean.starts_with("/") {
+        posix_join_clean(base, clean[1..clean.len()].clone())
+    } else {
+        posix_join_clean(base, clean)
+    }
+    if is_neg { "!${result}" } else { result }
+}
+
+/// Exact port of `globby/utilities.js` `normalizeDirectoryPatternForFastGlob`.
+pub fn gl_normalize_dir_pattern_for_fg(pattern: str) -> str {
+    if !pattern.ends_with("/") {
+        return pattern.clone()
+    }
+    let trimmed: str = fs_strip_trailing_slashes(pattern)
+    if trimmed.is_empty() {
+        return "/**"
+    }
+    if trimmed == "**" {
+        return "**/**"
+    }
+    let has_lead: bool = trimmed.starts_with("/")
+    let body: str = if has_lead { trimmed[1..trimmed.len()] } else { trimmed }
+    let has_inner: bool = body.contains("/")
+    let needs_rec: bool = !has_lead && !has_inner && !trimmed.starts_with("**/")
+    let pfx: str = if needs_rec { "**/" } else { "" }
+    "${pfx}${trimmed}/**"
+}
+
+/// Exact port of `fast-glob` `escapePosixPath` (`POSIX_UNESCAPED_GLOB_SYMBOLS_RE`).
+pub fn fg_escape_path(pattern: str) -> str {
+    let b: [u8] = pattern
+    let n: u64 = b.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let has_bs: bool = false
+        if b[i] == '\\' && i + 1u64 < n {
+            let nc: u8 = b[i + 1u64]
+            if nc == '(' || nc == ')' || nc == '*' || nc == '?' || nc == '['
+                || nc == ']' || nc == '{' || nc == '|' || nc == '}'
+            {
+                out.push_byte('\\')
+                out.push_byte(nc)
+                i += 2u64
+                continue
+            }
+            if nc == '!' && i == 0u64 {
+                out.push_str("\\!")
+                i += 2u64
+                continue
+            }
+            if (nc == '!' || nc == '+' || nc == '@') && i + 2u64 < n && b[i + 2u64] == '(' {
+                out.push_byte('\\')
+                out.push_byte(nc)
+                i += 2u64
+                continue
+            }
+            let is_esc_special: bool = nc == '!' || nc == '(' || nc == ')' || nc == '*'
+                || nc == '+' || nc == '?' || nc == '@' || nc == '[' || nc == ']'
+                || nc == '{' || nc == '|' || nc == '}'
+            if !is_esc_special {
+                out.push_str("\\\\")
+                i += 1u64
+                continue
+            }
+            has_bs = true
+        }
+        let c: u8 = b[i]
+        let _ = has_bs
+        if c == '(' || c == ')' || c == '*' || c == '?' || c == '['
+            || c == ']' || c == '{' || c == '|' || c == '}'
+        {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '!' && i == 0u64 {
+            out.push_str("\\!")
+        } else if (c == '!' || c == '+' || c == '@') && i + 1u64 < n && b[i + 1u64] == '(' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\\' {
+            let next_ok: bool = i + 1u64 < n && (
+                b[i + 1u64] == '!' || b[i + 1u64] == '(' || b[i + 1u64] == ')'
+                || b[i + 1u64] == '*' || b[i + 1u64] == '+' || b[i + 1u64] == '?'
+                || b[i + 1u64] == '@' || b[i + 1u64] == '[' || b[i + 1u64] == ']'
+                || b[i + 1u64] == '{' || b[i + 1u64] == '|' || b[i + 1u64] == '}'
+            )
+            if next_ok {
+                out.push_byte('\\')
+            } else {
+                out.push_str("\\\\")
+            }
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => pattern.clone() }
+}
+
+priv fn gl_has_gitignore_wildcards(value: str) -> bool {
+    let b: [u8] = value
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c == '*' || c == '?' || c == '[' {
+            let esc: bool = i > 0u64 && b[i - 1u64] == '\\'
+            if !esc { return true }
+        }
+    }
+    false
+}
+
+priv fn gl_has_micromatch_only(value: str) -> bool {
+    let b: [u8] = value
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c == '(' || c == ')' || c == '{' || c == '}' || c == '|' || c == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gl_unescape_gitignore(value: str) -> str {
+    let b: [u8] = value
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == '\\' && i + 1u64 < b.len {
+            out.push_byte(b[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => value.clone() }
+}
+
+priv fn gl_normalize_gitignore_for_ignore(value: str) -> str {
+    let b: [u8] = value
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == '\\' && i + 1u64 < b.len {
+            let nc: u8 = b[i + 1u64]
+            if nc == '*' || nc == '[' || nc == ']' || nc == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(nc)
+            i += 2u64
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => value.clone() }
+}
+
+priv fn gl_final_segment(value: str) -> str {
+    let s: str = fs_strip_trailing_slashes(value)
+    basename_of(s)
+}
+
+priv fn gl_to_standalone_rule(value: str) -> str {
+    if value.starts_with("#") || value.starts_with("!") {
+        "\\${value}"
+    } else {
+        value.clone()
+    }
+}
+
+priv fn gl_matches_name(pattern: str, name: str) -> bool fails { RxLimitError } {
+    let name_path: str = gl_unescape_gitignore(name)
+    if !gi_is_path_valid(name_path) {
+        return true
+    }
+    let norm_pat: str = gl_normalize_gitignore_for_ignore(pattern)
+    let gi: GitIgnore = GitIgnore.new(true)
+    let _ = gi.add_pattern(gl_to_standalone_rule(norm_pat))
+    gi.ignores(name_path)?
+}
+
+priv fn gl_could_name_same_path(pattern: str, name: str) -> bool fails { RxLimitError } {
+    if gl_has_gitignore_wildcards(pattern) && gl_has_gitignore_wildcards(name) {
+        return true
+    }
+    if gl_has_gitignore_wildcards(name) {
+        gl_matches_name(name, pattern)?
+    } else {
+        gl_matches_name(pattern, name)?
+    }
+}
+
+priv fn gl_to_literal_pattern(value: str) -> str {
+    fg_escape_path(gl_unescape_gitignore(value))
+}
+
+priv fn gl_anchor_to_cwd(rel_dir: str, body: str) -> str {
+    let base: str = if rel_dir.is_empty() { "." } else { rel_dir }
+    let joined: str = posix_join_clean(base, body)
+    if joined.is_empty() || joined == "." || joined.starts_with("..") || joined.starts_with("/") {
+        ""
+    } else {
+        joined
+    }
+}
+
+/// Exact port of `globby/utilities.js` `buildPrunePatternsAndGuards` for `fast-glob` traversal
+/// pruning (this is also what causes literal/unanchored `dir/` in `.gitignore` to match files
+/// named `dir` in Repomix!).
+pub fn gl_build_prune_patterns(
+    rules: [RawIgnoreRule],
+    mut matcher: GitIgnore,
+    searches_for_gitignore: bool,
+) -> (Vec<str>, Vec<str>) fails { RxLimitError } {
+    if rules.len == 0u64 {
+        return ([], [])
+    }
+    let neg_exact_lc: Set<str> = Set.new()
+    let neg_exact_list: Vec<str> = []
+    let neg_glob_names: Vec<str> = []
+    let has_negations: bool = false
+    for i in 0u64..rules.len {
+        let pat: str = rules[i].pattern
+        if pat.starts_with("!") {
+            let fs: str = gl_final_segment(pat[1..pat.len()])
+            if !fs.is_empty() {
+                has_negations = true
+                if gl_has_gitignore_wildcards(fs) {
+                    neg_glob_names.push(fs)
+                } else {
+                    let un: str = gl_unescape_gitignore(fs)
+                    if gi_is_path_valid(un) {
+                        let lc: str = gl_ascii_lower(un)
+                        if !neg_exact_lc.contains(lc) {
+                            neg_exact_lc.insert(lc)
+                            neg_exact_list.push(un)
+                        }
+                    } else {
+                        // Invalid path (e.g. '.', '..') conservatively blocks any match
+                        neg_glob_names.push(fs)
+                    }
+                }
+            }
+        }
+    }
+    let patterns: Vec<str> = []
+    let guard_names: Vec<str> = []
+
+    for i in 0u64..rules.len {
+        let pat: str = rules[i].pattern
+        let rel_dir: str = rules[i].rel_dir
+        if pat.starts_with("!") { continue }
+        let is_dir_pat: bool = pat.ends_with("/")
+        let clean: str = fs_strip_trailing_slashes(pat)
+        if clean.is_empty() { continue }
+        let body: str = if clean.starts_with("**/") && !clean[3..clean.len()].contains("/") {
+            clean[3..clean.len()].clone()
+        } else {
+            clean.clone()
+        }
+        let body_fs: str = gl_final_segment(body)
+        if searches_for_gitignore {
+            let matches_gi: bool = if !gl_has_gitignore_wildcards(body_fs) {
+                let un_b: str = gl_unescape_gitignore(body_fs)
+                !gi_is_path_valid(un_b) || gl_ascii_lower(un_b) == ".gitignore"
+            } else {
+                gl_could_name_same_path(body_fs, ".gitignore")?
+            }
+            if matches_gi {
+                continue
+            }
+        }
+        let is_glob: bool = gl_has_gitignore_wildcards(body)
+        if is_glob && gl_has_micromatch_only(body) {
+            continue
+        }
+        let dir_sfx: str = if is_dir_pat { "/" } else { "" }
+        if !body.contains("/") {
+            let can_skip: bool = true
+            if !is_glob {
+                let un_body: str = gl_unescape_gitignore(body)
+                if !gi_is_path_valid(un_body) || neg_exact_lc.contains(gl_ascii_lower(un_body)) {
+                    can_skip = false
+                }
+            } else {
+                for nn in neg_exact_list.view_of() {
+                    if gl_matches_name(body, nn)? {
+                        can_skip = false
+                        break
+                    }
+                }
+            }
+            if can_skip {
+                for nn in neg_glob_names.view_of() {
+                    if gl_could_name_same_path(body, nn)? {
+                        can_skip = false
+                        break
+                    }
+                }
+            }
+            if can_skip {
+                let pfx: str = if !rel_dir.is_empty() && !rel_dir.starts_with("..") {
+                    "${fg_escape_path(rel_dir)}/"
+                } else {
+                    ""
+                }
+                let leaf_p: str = if is_glob { body.clone() } else { gl_to_literal_pattern(body) }
+                let raw_fg: str = gl_normalize_dir_pattern_for_fg("/${pfx}**/${leaf_p}${dir_sfx}")
+                let fg_pat: str = if raw_fg.starts_with("/") { raw_fg[1..raw_fg.len()].clone() } else { raw_fg }
+                patterns.push(fg_pat)
+                guard_names.push(body.clone())
+                continue
+            }
+        }
+        let anchored_body: str = if body.starts_with("/") { body[1..body.len()].clone() } else { body.clone() }
+        let target_arg: str = if is_glob { anchored_body.clone() } else { gl_unescape_gitignore(anchored_body) }
+        let target: str = gl_anchor_to_cwd(rel_dir, target_arg)
+        if target.is_empty() { continue }
+        let gname: str = gl_final_segment(anchored_body)
+        if is_glob {
+            if !has_negations {
+                let raw_fg: str = gl_normalize_dir_pattern_for_fg("/${target}${dir_sfx}")
+                let fg_pat: str = if raw_fg.starts_with("/") { raw_fg[1..raw_fg.len()].clone() } else { raw_fg }
+                patterns.push(fg_pat)
+                guard_names.push(gname)
+            }
+            continue
+        }
+        if !matcher.ignores("${target}/")? {
+            continue
+        }
+        let raw_fg: str = gl_normalize_dir_pattern_for_fg("/${fg_escape_path(target)}${dir_sfx}")
+        let fg_pat: str = if raw_fg.starts_with("/") { raw_fg[1..raw_fg.len()].clone() } else { raw_fg }
+        patterns.push(fg_pat)
+        guard_names.push(gname)
+    }
+    (patterns, guard_names)
+}
+
+priv fn gl_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let any_u: bool = false
+    for i in 0u64..b.len {
+        if b[i] >= 'A' && b[i] <= 'Z' { any_u = true; break }
+    }
+    if !any_u { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn gl_negations_could_rescue(rules: [RawIgnoreRule], guard_names: [str]) -> bool fails { RxLimitError } {
+    if guard_names.len == 0u64 { return false }
+    for i in 0u64..rules.len {
+        let pat: str = rules[i].pattern
+        if pat.starts_with("!") {
+            let neg: str = gl_final_segment(pat[1..pat.len()])
+            if neg.is_empty() { continue }
+            for gn in guard_names {
+                if gl_could_name_same_path(gn, neg)? {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exact port of `globby/utilities.js` `convertIgnorePatternsForIgnoreFileSearch`.
+pub fn gl_convert_ignore_for_ignore_file_search(
+    ignore_patterns: [str],
+    ignore_file_names: [str],
+) -> Vec<str> fails { RxLimitError } {
+    if ignore_patterns.len == 0u64 { return [] }
+    let out: Vec<str> = []
+    for pat in ignore_patterns {
+        let expanded: Vec<str> = expand_brace_expansion(pat)?
+        let drop_it: bool = false
+        for ep in expanded {
+            let stripped: str = if ep.ends_with("/**") { ep[0..(ep.len() - 3u64)] } else { ep }
+            let name: str = gl_final_segment(stripped)
+            if name.is_empty() || gl_has_micromatch_only(name) {
+                drop_it = true
+                break
+            }
+            for ifn in ignore_file_names {
+                if gl_could_name_same_path(name, ifn)? {
+                    drop_it = true
+                    break
+                }
+            }
+            if drop_it { break }
+        }
+        if !drop_it {
+            out.push(pat.clone())
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// `fast-glob` `isDynamicPattern` & `globby` `directoryToGlob`
+// ---------------------------------------------------------------------------
+
+pub fn fg_has_brace_expansion(pattern: str) -> bool {
+    let b: [u8] = pattern
+    let open_i: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == '{' { open_i = i; break }
+    }
+    if open_i >= b.len { return false }
+    let close_i: u64 = b.len
+    for i in (open_i + 1u64)..b.len {
+        if b[i] == '}' { close_i = i; break }
+    }
+    if close_i >= b.len { return false }
+    let inner: str = pattern[open_i..close_i]
+    inner.contains(",") || inner.contains("..")
+}
+
+pub fn fg_is_dynamic_pattern(pattern: str) -> bool {
+    if pattern.is_empty() { return false }
+    let b: [u8] = pattern
+    if pattern.contains("\\") { return true }
+    if b[0] == '!' { return true }
+    if pattern.contains("*") || pattern.contains("?") { return true }
+    // Character class [...]
+    let lb: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == '[' && lb == b.len { lb = i }
+        else if b[i] == ']' && lb < b.len { return true }
+        else if b[i] == '[' { lb = i }
+    }
+    // Extglob [!@*+?] (
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if (c == '!' || c == '*' || c == '+' || c == '?' || c == '@') && i + 1u64 < b.len && b[i + 1u64] == '(' {
+            for j in (i + 2u64)..b.len {
+                if b[j] == ')' { return true }
+            }
+        }
+    }
+    // Regex group (a|b)
+    for i in 0u64..b.len {
+        if b[i] == '(' {
+            let has_pipe: bool = false
+            for j in (i + 1u64)..b.len {
+                if b[j] == '|' { has_pipe = true }
+                else if b[j] == ')' { if has_pipe { return true }; break }
+            }
+        }
+    }
+    fg_has_brace_expansion(pattern)
+}
+
+priv fn gl_has_ext_non_dot(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0u64 || b[0] == '.' { return false }
+    for i in 1u64..b.len {
+        if b[i] == '.' && i + 1u64 < b.len {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gl_should_expand_globstar_dir(pattern: str) -> bool {
+    let b: [u8] = pattern
+    let last_gs: i64 = -1i64
+    if b.len < 4u64 { return false }
+    for i in 0u64..(b.len - 2u64) {
+        if b[i] == '*' && b[i + 1u64] == '*' && b[i + 2u64] == '/' {
+            last_gs = i.to_i64()
+        }
+    }
+    if last_gs < 0i64 { return false }
+    let dirname: str = pattern[(last_gs.to_u64() + 3u64)..b.len]
+    if dirname.is_empty() || dirname.contains("/") { return false }
+    let db: [u8] = dirname
+    for i in 0u64..db.len {
+        let c: u8 = db[i]
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' {
+            return false
+        }
+    }
+    !gl_has_ext_non_dot(dirname)
+}
+
+/// Exact port of `globby/index.js` `directoryToGlobSync` (with default `expandDirectories: true`).
+pub fn gl_directory_to_glob(patterns: [str], root_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for pat in patterns {
+        let is_neg: bool = pat.starts_with("!")
+        let check: str = if is_neg { pat[1..pat.len()].clone() } else { pat.clone() }
+        if gl_should_expand_globstar_dir(check) {
+            out.push(posix_join_clean(pat, "**"))
+            continue
+        }
+        let full_p: str = if check.starts_with("/") { check.clone() } else { std.path.join(root_dir, check) }
+        let is_dir: bool = false
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full_p)?) } catch { std.sys.IoError { .. } => .None }
+        if st_opt is .Some(st) {
+            is_dir = st.kind is std.sys.FileKind.Dir
+        }
+        if is_dir {
+            out.push(posix_join_clean(pat, "**"))
+        } else {
+            out.push(pat.clone())
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Fast-glob EntryFilter matcher set (positive + relative negative)
+// ---------------------------------------------------------------------------
+
+pub struct FgPatternSet {
+    pub matchers: Vec<PicoMatcher>
+    pub matcher_scopes: Vec<str>
+    pub matcher_must_contain: Vec<str>
+    pub exact_set: Set<str>
+    pub exact_prefix_dirs: Set<str>
+    pub any_dir_exact: Set<str>
+    pub any_leaf_exact: Set<str>
+    pub any_ext_exact: Set<str>
+    pub any_leaf_suffixes: Vec<str>
+    pub any_leaf_prefixes: Vec<str>
+    pub any_seg_suffixes: Vec<str>
+    pub any_seg_prefixes: Vec<str>
+    pub any_seg_pycod: bool
+    pub root_suffixes: Vec<str>
+    pub any_leaf_pycod: bool
+    pub scoped_prefix_ids: Map<str, u64>
+    pub scoped_buckets: Vec<Vec<u64>>
+    pub unscoped_matchers: Vec<u64>
+}
+
+pub fn FgPatternSet.new() -> FgPatternSet {
+    FgPatternSet {
+        matchers: []
+        matcher_scopes: []
+        matcher_must_contain: []
+        exact_set: Set.new()
+        exact_prefix_dirs: Set.new()
+        any_dir_exact: Set.new()
+        any_leaf_exact: Set.new()
+        any_ext_exact: Set.new()
+        any_leaf_suffixes: []
+        any_leaf_prefixes: []
+        any_seg_suffixes: []
+        any_seg_prefixes: []
+        any_seg_pycod: false
+        root_suffixes: []
+        any_leaf_pycod: false
+        scoped_prefix_ids: Map.new()
+        scoped_buckets: []
+        unscoped_matchers: []
+    }
+}
+
+priv fn fg_extract_must_contain(p: str) -> str {
+    let s: str = if p.starts_with("./") { p[2..p.len()] } else { p }
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c >= 0x80u8 || c == '\\' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == '(' || c == ')' || c == '|' || c == '!' || c == '+' || c == '@'
+        {
+            return ""
+        }
+    }
+    let best_s: u64 = 0u64
+    let best_l: u64 = 0u64
+    let s0: u64 = 0u64
+    for i in 0u64..(b.len + 1u64) {
+        if i == b.len || b[i] == '*' || b[i] == '?' || b[i] == '/' {
+            let clen: u64 = i - s0
+            if clen > best_l {
+                best_s = s0
+                best_l = clen
+            }
+            s0 = i + 1u64
+        }
+    }
+    if best_l == 0u64 { "" } else { s[best_s..(best_s + best_l)].clone() }
+}
+
+priv fn fg_static_first_seg(p: str) -> str {
+    if p.starts_with("/") || p.starts_with("./") || p.starts_with("!") { return "" }
+    let b: [u8] = p
+    let slash: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == '/' { slash = i; break }
+    }
+    if slash == 0u64 || slash >= b.len { return "" }
+    let seg0: str = p[0..slash]
+    if fg_has_meta(seg0) { return "" }
+    seg0.clone()
+}
+
+priv fn fg_has_meta(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == '(' || c == ')' || c == '|' || c == '\\' || c == '!' || c == '+' || c == '@'
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn FgPatternSet.add_processed(mut ps: FgPatternSet, raw_pat: str, dot: bool) fails { RxLimitError } {
+    let expanded: Vec<str> = if raw_pat.contains("{") {
+        expand_brace_expansion(raw_pat)?
+    } else {
+        let one: Vec<str> = []
+        one.push(raw_pat.clone())
+        move one
+    }
+    for ep in expanded {
+        let p: str = if ep.contains("//") { fs_remove_duplicate_slashes(ep) } else { ep.clone() }
+        if p.is_empty() { continue }
+        // Fast paths (provably identical to picomatch with { dot: true, strictSlashes: false })
+        if dot && !fg_has_meta(p) && p != "." && !p.starts_with("./") && !p.starts_with("/") && !p.ends_with("/") {
+            ps.exact_set.insert(p)
+            continue
+        }
+        if dot && p.ends_with("/**") && p.len() > 3u64 {
+            let head: str = p[0..(p.len() - 3u64)]
+            if !fg_has_meta(head) && head != "." && !head.starts_with("./") && !head.starts_with("/") {
+                ps.exact_prefix_dirs.insert(head.clone())
+                continue
+            }
+            if head.starts_with("**/") && head.len() > 3u64 {
+                let mid: str = head[3..head.len()]
+                if !mid.contains("/") && !fg_has_meta(mid) && mid != "." && mid != ".." {
+                    ps.any_dir_exact.insert(mid.clone())
+                    continue
+                }
+                if mid == "*.py[cod]" {
+                    ps.any_seg_pycod = true
+                    continue
+                }
+                if mid.starts_with("*.") && mid.len() > 2u64 {
+                    let ext: str = mid[1..mid.len()]
+                    if !ext.contains("/") && !fg_has_meta(ext) && ext.len() > 1u64 {
+                        ps.any_seg_suffixes.push(ext.clone())
+                        continue
+                    }
+                }
+                if mid.ends_with("*") && mid.len() > 1u64 {
+                    let pfx: str = mid[0..(mid.len() - 1u64)]
+                    if !pfx.contains("/") && !fg_has_meta(pfx) && !pfx.starts_with(".") {
+                        ps.any_seg_prefixes.push(pfx.clone())
+                        continue
+                    }
+                }
+            }
+        }
+        if dot && p == "**/*.py[cod]" {
+            ps.any_leaf_pycod = true
+            continue
+        }
+        if dot && p.starts_with("**/") && p.len() > 3u64 {
+            let leaf: str = p[3..p.len()]
+            if !leaf.contains("/") && !fg_has_meta(leaf) && leaf != "." && leaf != ".." {
+                ps.any_leaf_exact.insert(leaf.clone())
+                continue
+            }
+            if leaf.starts_with("*.") && leaf.len() > 2u64 {
+                let ext: str = leaf[1..leaf.len()] // includes '.'
+                if !ext.contains("/") && !fg_has_meta(ext) && ext.len() > 1u64 {
+                    if !ext[1..ext.len()].contains(".") {
+                        ps.any_ext_exact.insert(ext.clone())
+                    } else {
+                        ps.any_leaf_suffixes.push(ext.clone())
+                    }
+                    continue
+                }
+            }
+            if leaf.ends_with("*") && leaf.len() > 1u64 {
+                let pfx: str = leaf[0..(leaf.len() - 1u64)]
+                if !pfx.contains("/") && !fg_has_meta(pfx) && !pfx.starts_with(".") {
+                    ps.any_leaf_prefixes.push(pfx.clone())
+                    continue
+                }
+            }
+        }
+        if dot && p.starts_with("*.") && p.len() > 2u64 {
+            let ext: str = p[1..p.len()]
+            if !ext.contains("/") && !fg_has_meta(ext) && ext.len() > 1u64 {
+                ps.root_suffixes.push(ext.clone())
+                continue
+            }
+        }
+        let opts: PicoOptions = PicoOptions.default_fg()
+        opts.dot = dot
+        let midx: u64 = ps.matchers.len()
+        let scope0: str = fg_static_first_seg(p)
+        let mc: str = fg_extract_must_contain(p)
+        ps.matchers.push(picomatch_compile(p, opts))
+        ps.matcher_scopes.push(scope0.clone())
+        ps.matcher_must_contain.push(mc)
+        if scope0.is_empty() {
+            ps.unscoped_matchers.push(midx)
+        } else {
+            match ps.scoped_prefix_ids.get_cloned_str(scope0) {
+                .Some(bid) => { ps.scoped_buckets[bid].push(midx) }
+                .None => {
+                    let bid: u64 = ps.scoped_buckets.len()
+                    let v: Vec<u64> = []
+                    v.push(midx)
+                    ps.scoped_buckets.push(v)
+                    ps.scoped_prefix_ids.insert(scope0, bid)
+                }
+            }
+        }
+    }
+}
+
+pub fn FgPatternSet.matches_raw(ps: view FgPatternSet, rel: str, leaf: str) -> bool fails { RxLimitError } {
+    if ps.exact_set.len() > 0u64 && ps.exact_set.contains(rel) {
+        return true
+    }
+    if ps.any_leaf_exact.len() > 0u64 && ps.any_leaf_exact.contains(leaf) {
+        return true
+    }
+    if ps.any_ext_exact.len() > 0u64 {
+        let lb: [u8] = leaf
+        let k: u64 = lb.len
+        while k > 0u64 {
+            k -= 1u64
+            if lb[k] == '.' {
+                if ps.any_ext_exact.contains(leaf[k..lb.len]) {
+                    return true
+                }
+                break
+            }
+        }
+    }
+    if ps.any_leaf_pycod {
+        if leaf.ends_with(".pyc") || leaf.ends_with(".pyo") || leaf.ends_with(".pyd") {
+            return true
+        }
+    }
+    if ps.any_leaf_suffixes.len() > 0u64 {
+        for sfx in ps.any_leaf_suffixes.view_of() {
+            if leaf.ends_with(sfx) {
+                return true
+            }
+        }
+    }
+    if ps.any_leaf_prefixes.len() > 0u64 {
+        for pfx in ps.any_leaf_prefixes.view_of() {
+            if leaf.starts_with(pfx) {
+                return true
+            }
+        }
+    }
+    if ps.root_suffixes.len() > 0u64 && !rel.contains("/") {
+        for sfx in ps.root_suffixes.view_of() {
+            if leaf.ends_with(sfx) {
+                return true
+            }
+        }
+    }
+    if ps.exact_prefix_dirs.len() > 0u64 {
+        if ps.exact_prefix_dirs.contains(rel) {
+            return true
+        }
+        let rb: [u8] = rel
+        for i in 0u64..rb.len {
+            if rb[i] == '/' && ps.exact_prefix_dirs.contains(rel[0..i]) {
+                return true
+            }
+        }
+    }
+    if ps.any_dir_exact.len() > 0u64 {
+        let rb: [u8] = rel
+        let s0: u64 = 0u64
+        for i in 0u64..(rb.len + 1u64) {
+            if i == rb.len || rb[i] == '/' {
+                if i > s0 && ps.any_dir_exact.contains(rel[s0..i]) {
+                    return true
+                }
+                s0 = i + 1u64
+            }
+        }
+    }
+    if ps.any_seg_pycod || ps.any_seg_suffixes.len() > 0u64 || ps.any_seg_prefixes.len() > 0u64 {
+        let rb: [u8] = rel
+        let s0: u64 = 0u64
+        for i in 0u64..(rb.len + 1u64) {
+            if i == rb.len || rb[i] == '/' {
+                if i > s0 {
+                    let seg: str = rel[s0..i]
+                    // In picomatch 2.3.2 (`strictSlashes: false`), `**/mid/**` matches the leaf
+                    // segment too UNLESS `mid` ends with `*` (`**/pfx*/**` requires a trailing `/`).
+                    if ps.any_seg_pycod && (seg.ends_with(".pyc") || seg.ends_with(".pyo") || seg.ends_with(".pyd")) {
+                        return true
+                    }
+                    if ps.any_seg_suffixes.len() > 0u64 {
+                        for sfx in ps.any_seg_suffixes.view_of() {
+                            if seg.ends_with(sfx) { return true }
+                        }
+                    }
+                    if i < rb.len && ps.any_seg_prefixes.len() > 0u64 {
+                        for pfx in ps.any_seg_prefixes.view_of() {
+                            if seg.starts_with(pfx) { return true }
+                        }
+                    }
+                }
+                s0 = i + 1u64
+            }
+        }
+    }
+    if ps.unscoped_matchers.len() > 0u64 {
+        for midx in ps.unscoped_matchers.view_of() {
+            let mc: str = ps.matcher_must_contain[midx]
+            if !mc.is_empty() && !rel.contains(mc) { continue }
+            if ps.matchers[midx].is_match(rel)? {
+                return true
+            }
+        }
+    }
+    if ps.scoped_buckets.len() > 0u64 {
+        let rb: [u8] = rel
+        let slash: u64 = rb.len
+        for i in 0u64..rb.len {
+            if rb[i] == '/' { slash = i; break }
+        }
+        let seg0: str = rel[0..slash]
+        if ps.scoped_prefix_ids.get_cloned_str(seg0) is .Some(bid) {
+            for midx in ps.scoped_buckets[bid].view_of() {
+                let mc: str = ps.matcher_must_contain[midx]
+                if !mc.is_empty() && !rel.contains(mc) { continue }
+                if ps.matchers[midx].is_match(rel)? {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exact `fast-glob` `EntryFilter._isMatchToPatterns` check.
+pub fn FgPatternSet.matches_entry(ps: view FgPatternSet, rel: str, leaf: str, is_dir: bool) -> bool fails { RxLimitError } {
+    if ps.matches_raw(rel, leaf)? {
+        return true
+    }
+    if is_dir && ps.any_seg_prefixes.len() > 0u64 {
+        for pfx in ps.any_seg_prefixes.view_of() {
+            if leaf.starts_with(pfx) { return true }
+        }
+    }
+    if is_dir && ps.matchers.len() > 0u64 {
+        let rel_slash: str = "${rel}/"
+        if ps.unscoped_matchers.len() > 0u64 {
+            for midx in ps.unscoped_matchers.view_of() {
+                let mc: str = ps.matcher_must_contain[midx]
+                if !mc.is_empty() && !rel_slash.contains(mc) { continue }
+                if ps.matchers[midx].is_match(rel_slash)? {
+                    return true
+                }
+            }
+        }
+        if ps.scoped_buckets.len() > 0u64 {
+            let rb: [u8] = rel
+            let slash: u64 = rb.len
+            for i in 0u64..rb.len {
+                if rb[i] == '/' { slash = i; break }
+            }
+            let seg0: str = rel[0..slash]
+            if ps.scoped_prefix_ids.get_cloned_str(seg0) is .Some(bid) {
+                for midx in ps.scoped_buckets[bid].view_of() {
+                    let mc: str = ps.matcher_must_contain[midx]
+                    if !mc.is_empty() && !rel_slash.contains(mc) { continue }
+                    if ps.matchers[midx].is_match(rel_slash)? {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `file_path` is matched by any deferred ignore-control-file pattern
+/// (`minimatch(p, pat, { dot: true }) || minimatch(p, pat + "/**", { dot: true })`).
+pub fn matches_deferred_ignore_control(file_path: str, deferred_patterns: [str]) -> bool fails { RxLimitError } {
+    if deferred_patterns.len == 0u64 { return false }
+    let opts: PicoOptions = PicoOptions.default_fg()
+    for pat in deferred_patterns {
+        let p: str = fs_strip_trailing_slashes(pat)
+        let m1: PicoMatcher = picomatch_compile(p, opts)
+        if m1.is_match(file_path)? { return true }
+        let m2: PicoMatcher = picomatch_compile("${p}/**", opts)
+        if m2.is_match(file_path)? { return true }
+    }
+    false
+}

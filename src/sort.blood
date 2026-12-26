@@ -1,0 +1,625 @@
+/// Repomix 1.19.0 path sorting (segment-wise, directory-first, ICU `en_US` collation order),
+/// directory tree rendering, and Git change-count sorting.
+namespace bloodmix
+
+/// Primary collation rank for ASCII bytes matching Node/ICU `en_US.UTF-8` `localeCompare`:
+/// spaces < punctuation < general symbols & emoji < currency (`$`) < digits < Latin < other scripts.
+priv fn ascii_primary_rank(b: u8) -> u32 {
+    if b == ' ' { return 10_000u32 }
+    if b == '_' { return 11_000u32 }
+    if b == '-' { return 12_000u32 }
+    if b == ',' { return 13_000u32 }
+    if b == ';' { return 14_000u32 }
+    if b == ':' { return 15_000u32 }
+    if b == '!' { return 16_000u32 }
+    if b == '?' { return 17_000u32 }
+    if b == '.' { return 18_000u32 }
+    if b == '\'' { return 19_000u32 }
+    if b == '"' { return 20_000u32 }
+    if b == '(' { return 21_000u32 }
+    if b == ')' { return 22_000u32 }
+    if b == '[' { return 23_000u32 }
+    if b == ']' { return 24_000u32 }
+    if b == '{' { return 25_000u32 }
+    if b == '}' { return 26_000u32 }
+    if b == '@' { return 27_000u32 }
+    if b == '*' { return 28_000u32 }
+    if b == '/' { return 29_000u32 }
+    if b == '\\' { return 30_000u32 }
+    if b == '&' { return 31_000u32 }
+    if b == '#' { return 32_000u32 }
+    if b == '%' { return 33_000u32 }
+    if b == '`' { return 34_000u32 }
+    if b == '^' { return 35_000u32 }
+    if b == '+' { return 36_000u32 }
+    if b == '<' { return 37_000u32 }
+    if b == '=' { return 38_000u32 }
+    if b == '>' { return 39_000u32 }
+    if b == '|' { return 40_000u32 }
+    if b == '~' { return 41_000u32 }
+    if b == '$' { return 80_000u32 }
+    if b >= '0' && b <= '9' { return 100_000u32 + (b - '0').to_u32() }
+    if b >= 'a' && b <= 'z' { return 200_000u32 + (b - 'a').to_u32() }
+    if b >= 'A' && b <= 'Z' { return 200_000u32 + (b - 'A').to_u32() }
+    // Control chars / whitespace before space
+    if b == '\t' || b == '\n' || b == '\r' { return 9_000u32 + b.to_u32() }
+    b.to_u32()
+}
+
+/// Whether `cp` is primary-ignorable in UCA (combining marks, variation selectors, ZWJ/ZWNJ).
+priv fn is_primary_ignorable(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
+        || cp == 0xFEFFu32
+        || cp == 0x00ADu32
+}
+
+/// Maps Latin-1 Supplement (`0xC0..0xFF`, excluding `×`/`÷`) and Latin Extended-A (`0x100..0x17F`)
+/// to `(base_latin_idx 0..25, is_upper)`. Returns `(255, false)` if not a Latin letter.
+priv fn latin_fold(cp: u32) -> (u32, bool) {
+    // Latin-1 Supplement uppercase 0xC0..0xDE (excluding 0xD7 ×)
+    if cp >= 0xC0u32 && cp <= 0xC6u32 { return (0u32, true) }   // À..Æ -> a
+    if cp == 0xC7u32 { return (2u32, true) }                   // Ç -> c
+    if cp >= 0xC8u32 && cp <= 0xCBu32 { return (4u32, true) }  // È..Ë -> e
+    if cp >= 0xCCu32 && cp <= 0xCFu32 { return (8u32, true) }  // Ì..Ï -> i
+    if cp == 0xD0u32 { return (3u32, true) }                   // Ð -> d
+    if cp == 0xD1u32 { return (13u32, true) }                  // Ñ -> n
+    if cp >= 0xD2u32 && cp <= 0xD6u32 || cp == 0xD8u32 { return (14u32, true) } // Ò..Ö, Ø -> o
+    if cp >= 0xD9u32 && cp <= 0xDCu32 { return (20u32, true) } // Ù..Ü -> u
+    if cp == 0xDDu32 { return (24u32, true) }                  // Ý -> y
+    if cp == 0xDEu32 { return (19u32, true) }                  // Þ -> t
+    if cp == 0xDFu32 { return (18u32, false) }                 // ß -> s
+    // Latin-1 Supplement lowercase 0xE0..0xFF (excluding 0xF7 ÷)
+    if cp >= 0xE0u32 && cp <= 0xE6u32 { return (0u32, false) } // à..æ -> a
+    if cp == 0xE7u32 { return (2u32, false) }                  // ç -> c
+    if cp >= 0xE8u32 && cp <= 0xEBu32 { return (4u32, false) } // è..ë -> e
+    if cp >= 0xECu32 && cp <= 0xEFu32 { return (8u32, false) } // ì..ï -> i
+    if cp == 0xF0u32 { return (3u32, false) }                  // ð -> d
+    if cp == 0xF1u32 { return (13u32, false) }                 // ñ -> n
+    if cp >= 0xF2u32 && cp <= 0xF6u32 || cp == 0xF8u32 { return (14u32, false) } // ò..ö, ø -> o
+    if cp >= 0xF9u32 && cp <= 0xFCu32 { return (20u32, false) } // ù..ü -> u
+    if cp == 0xFDu32 || cp == 0xFFu32 { return (24u32, false) } // ý, ÿ -> y
+    if cp == 0xFEu32 { return (19u32, false) }                 // þ -> t
+    // Latin Extended-A (0x100..0x17F)
+    if cp >= 0x100u32 && cp <= 0x17Fu32 {
+        let up: bool = (cp & 1u32) == 0u32
+        if cp <= 0x105u32 { return (0u32, up) }   // Ā..ą -> a
+        if cp <= 0x10Du32 { return (2u32, up) }   // Ć..č -> c
+        if cp <= 0x111u32 { return (3u32, up) }   // Ď..đ -> d
+        if cp <= 0x11Bu32 { return (4u32, up) }   // Ē..ě -> e
+        if cp <= 0x123u32 { return (6u32, up) }   // Ĝ..ģ -> g
+        if cp <= 0x127u32 { return (7u32, up) }   // Ĥ..ħ -> h
+        if cp <= 0x131u32 { return (8u32, if cp == 0x130u32 { true } else if cp == 0x131u32 { false } else { up }) } // Ĩ..ı -> i
+        if cp <= 0x135u32 { return (9u32, up) }   // Ĳ..ĵ -> j
+        if cp <= 0x138u32 { return (10u32, if cp == 0x138u32 { false } else { up }) } // Ķ..ĸ -> k
+        if cp <= 0x142u32 { return (11u32, (cp & 1u32) == 1u32) } // Ĺ..ł -> l
+        if cp <= 0x14Bu32 { return (13u32, if cp == 0x149u32 { false } else { (cp & 1u32) == 0u32 }) } // Ń..ŋ -> n
+        if cp <= 0x153u32 { return (14u32, up) }  // Ō..œ -> o
+        if cp <= 0x159u32 { return (17u32, up) }  // Ŕ..ř -> r
+        if cp <= 0x161u32 { return (18u32, up) }  // Ś..š -> s
+        if cp <= 0x167u32 { return (19u32, up) }  // Ţ..ŧ -> t
+        if cp <= 0x173u32 { return (20u32, up) }  // Ũ..ų -> u
+        if cp <= 0x175u32 { return (22u32, up) }  // Ŵ..ŵ -> w
+        if cp <= 0x178u32 { return (24u32, cp == 0x176u32 || cp == 0x178u32) } // Ŷ..Ÿ -> y
+        return (25u32, (cp & 1u32) == 1u32)       // Ź..ž -> z
+    }
+    (255u32, false)
+}
+
+/// Primary collation weight approximating Node/ICU `en_US.UTF-8` UCA/CLDR root order:
+/// space < punctuation < general symbols & emoji < currency < digits < Latin < Greek < Cyrillic
+/// < Hebrew < Arabic < Devanagari < Bangla < other Indic < Hangul < Kana < CJK.
+priv fn cp_collation_primary(cp: u32) -> u32 {
+    if cp < 128u32 {
+        return ascii_primary_rank(cp.to_u8())
+    }
+    // Spaces
+    if cp == 0x00A0u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 {
+        return 10_000u32
+    }
+    // Punctuation (Unicode dashes, quotes, ellipsis, CJK punctuation)
+    if cp >= 0x2010u32 && cp <= 0x2015u32 { return 12_001u32 + (cp - 0x2010u32) }
+    if cp == 0x3001u32 { return 13_001u32 } // 、
+    if cp == 0x00A1u32 { return 16_001u32 } // ¡
+    if cp == 0x00BFu32 { return 17_001u32 } // ¿
+    if cp == 0x2026u32 { return 18_001u32 } // …
+    if cp == 0x3002u32 { return 18_002u32 } // 。
+    if cp == 0x2018u32 || cp == 0x2019u32 { return 19_001u32 + (cp - 0x2018u32) }
+    if cp == 0x201Cu32 || cp == 0x201Du32 { return 20_001u32 + (cp - 0x201Cu32) }
+    if cp == 0x00ABu32 { return 20_003u32 } // «
+    if cp == 0x00BBu32 { return 20_004u32 } // »
+    if cp >= 0x3008u32 && cp <= 0x301Fu32 { return 26_500u32 + (cp - 0x3008u32) } // CJK brackets 「」『』【】
+    if (cp >= 0x2016u32 && cp <= 0x206Fu32) || (cp >= 0x3003u32 && cp <= 0x303Fu32) {
+        return 33_500u32 + (cp & 0xFFu32)
+    }
+    // Currency symbols (sort AFTER symbols/emoji and BEFORE digits in ICU en_US)
+    if cp == 0x00A2u32 { return 80_001u32 } // ¢
+    if cp == 0x00A3u32 { return 80_002u32 } // £
+    if cp == 0x00A4u32 { return 80_003u32 } // ¤
+    if cp == 0x00A5u32 { return 80_004u32 } // ¥
+    if cp == 0x20ACu32 { return 80_005u32 } // €
+    if cp >= 0x20A0u32 && cp <= 0x20CFu32 { return 80_010u32 + (cp - 0x20A0u32) }
+    // General symbols, math, arrows, dingbats, and Emoji (all before currency & digits)
+    if cp == 0x00A9u32 { return 35_100u32 } // ©
+    if cp == 0x00AEu32 { return 35_200u32 } // ®
+    if cp == 0x00B1u32 { return 36_100u32 } // ±
+    if cp == 0x00F7u32 { return 36_200u32 } // ÷
+    if cp == 0x00D7u32 { return 36_300u32 } // ×
+    if cp >= 0x00A6u32 && cp <= 0x00BEu32 { return 35_300u32 + (cp - 0x00A6u32) }
+    if cp >= 0x2190u32 && cp <= 0x21FFu32 { return 35_500u32 + (cp - 0x2190u32) } // Arrows
+    if cp >= 0x2200u32 && cp <= 0x25FFu32 { return 42_000u32 + (cp - 0x2200u32) } // Math / geometric / box
+    if cp >= 0x2600u32 && cp <= 0x27BFu32 { return 45_000u32 + (cp - 0x2600u32) } // Misc symbols & dingbats
+    if (cp >= 0x2070u32 && cp <= 0x218Fu32) || (cp >= 0x27C0u32 && cp <= 0x2BFFu32) {
+        return 47_000u32 + (cp & 0x0FFFu32)
+    }
+    // Supplementary Emoji & Symbols (U+1F000..U+1FFFF)
+    if cp >= 0x1F000u32 && cp <= 0x1FFFFu32 {
+        return 50_000u32 + (cp - 0x1F000u32)
+    }
+    // Unicode decimal digits (primary equal to ASCII digits 0..9)
+    if cp >= 0x0660u32 && cp <= 0x0669u32 { return 100_000u32 + (cp - 0x0660u32) }
+    if cp >= 0x06F0u32 && cp <= 0x06F9u32 { return 100_000u32 + (cp - 0x06F0u32) }
+    if cp >= 0x0966u32 && cp <= 0x096Fu32 { return 100_000u32 + (cp - 0x0966u32) }
+    if cp >= 0x09E6u32 && cp <= 0x09EFu32 { return 100_000u32 + (cp - 0x09E6u32) }
+    if cp >= 0xFF10u32 && cp <= 0xFF19u32 { return 100_000u32 + (cp - 0xFF10u32) }
+    // Latin-1 Supplement & Latin Extended-A folded to base Latin a..z
+    let (lat_idx, _lat_up) = latin_fold(cp)
+    if lat_idx < 26u32 {
+        return 200_000u32 + lat_idx
+    }
+    // Greek (case-folded)
+    if cp >= 0x0370u32 && cp <= 0x03FFu32 {
+        let g: u32 = if cp >= 0x0391u32 && cp <= 0x03A9u32 { cp + 32u32 } else { cp }
+        return 300_000u32 + (g - 0x0370u32)
+    }
+    // Cyrillic (case-folded, Ё/ё -> е)
+    if cp >= 0x0400u32 && cp <= 0x04FFu32 {
+        let c: u32 = if cp == 0x0401u32 || cp == 0x0451u32 {
+            0x0435u32
+        } else if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+            cp + 32u32
+        } else {
+            cp
+        }
+        return 400_000u32 + (c - 0x0400u32)
+    }
+    // Hebrew
+    if cp >= 0x0590u32 && cp <= 0x05FFu32 { return 520_000u32 + (cp - 0x0590u32) }
+    // Arabic
+    if cp >= 0x0600u32 && cp <= 0x06FFu32 { return 600_000u32 + (cp - 0x0600u32) }
+    // Devanagari
+    if cp >= 0x0900u32 && cp <= 0x097Fu32 { return 700_000u32 + (cp - 0x0900u32) }
+    // Bangla (Bengali)
+    if cp >= 0x0980u32 && cp <= 0x09FFu32 { return 710_000u32 + (cp - 0x0980u32) }
+    // Other Indic / SE Asian / BMP scripts
+    if cp >= 0x0A00u32 && cp <= 0x1FFFu32 { return 720_000u32 + (cp - 0x0A00u32) }
+    // Hangul syllables (sort before Hiragana/Katakana in CLDR root)
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return 900_000u32 + (cp - 0xAC00u32) }
+    if cp >= 0x3130u32 && cp <= 0x318Fu32 { return 899_000u32 + (cp - 0x3130u32) }
+    // Hiragana & Katakana (fold Katakana to Hiragana primary)
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 {
+        let k: u32 = if cp >= 0x30A1u32 && cp <= 0x30F6u32 { cp - 0x60u32 } else { cp }
+        return 950_000u32 + (k - 0x3040u32)
+    }
+    // CJK Unified Ideographs (BMP + Ext A + Ext B..)
+    if (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3400u32 && cp <= 0x4DBFu32) || (cp >= 0x20000u32 && cp <= 0x2FFFFu32) {
+        return 1_000_000u32 + cp
+    }
+    // Fullwidth ASCII letters/punctuation
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        return ascii_primary_rank((cp - 0xFF00u32 + 0x20u32).to_u8())
+    }
+    2_000_000u32 + cp
+}
+
+priv fn is_upper_cp(cp: u32) -> bool {
+    if cp >= 65u32 && cp <= 90u32 { return true }
+    let (lat_idx, lat_up) = latin_fold(cp)
+    if lat_idx < 26u32 { return lat_up }
+    if cp >= 0x0391u32 && cp <= 0x03A9u32 { return true }
+    if (cp >= 0x0410u32 && cp <= 0x042Fu32) || cp == 0x0401u32 { return true }
+    false
+}
+
+/// Secondary weight for Latin / Kana / Cyrillic tie-breaking (unaccented < accented, Hiragana < Katakana).
+priv fn cp_secondary_rank(cp: u32) -> u32 {
+    if cp < 128u32 { return 0u32 }
+    // Katakana after Hiragana
+    if cp >= 0x30A1u32 && cp <= 0x30F6u32 { return 1u32 }
+    // Cyrillic Ё/ё after Е/е
+    if cp == 0x0401u32 || cp == 0x0451u32 { return 1u32 }
+    // Latin-1 / Latin Extended-A: fold case so accented lowercase & uppercase share secondary rank
+    if cp >= 0xC0u32 && cp <= 0xDEu32 && cp != 0xD7u32 { return cp + 32u32 }
+    if cp >= 0x100u32 && cp <= 0x17Fu32 {
+        let (_, up) = latin_fold(cp)
+        return if up { cp + 1u32 } else { cp }
+    }
+    cp
+}
+
+priv fn decode_cp_step(b: [u8], i: u64) -> (u32, u64) {
+    let c: u8 = b[i]
+    if c < 0x80u8 {
+        return (c.to_u32(), 1u64)
+    }
+    if c < 0xE0u8 && i + 1u64 < b.len {
+        let cp: u32 = ((c & 0x1Fu8).to_u32() << 6u32) | (b[i + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if c < 0xF0u8 && i + 2u64 < b.len {
+        let cp: u32 = ((c & 0x0Fu8).to_u32() << 12u32)
+            | ((b[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[i + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if i + 3u64 < b.len {
+        let cp: u32 = ((c & 0x07u8).to_u32() << 18u32)
+            | ((b[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((b[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[i + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (c.to_u32(), 1u64)
+}
+
+/// Compares two path segments matching ICU `en_US.UTF-8` `localeCompare`:
+/// Level 1: primary weights (skipping primary-ignorable combining marks & variation selectors).
+/// Level 2: secondary tie-breaker (unaccented before accented, Hiragana before Katakana).
+/// Level 3: tertiary / case tie-breaker (lowercase before uppercase, matching `en_US`).
+pub fn cmp_locale(a: [u8], b: [u8]) -> Ordering {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let na: u64 = a.len
+    let nb: u64 = b.len
+    while ia < na || ib < nb {
+        let has_a: bool = false
+        let ca: u32 = 0u32
+        while ia < na {
+            let (cp, st) = decode_cp_step(a, ia)
+            ia += st
+            if !is_primary_ignorable(cp) {
+                ca = cp
+                has_a = true
+                break
+            }
+        }
+        let has_b: bool = false
+        let cb: u32 = 0u32
+        while ib < nb {
+            let (cp, st) = decode_cp_step(b, ib)
+            ib += st
+            if !is_primary_ignorable(cp) {
+                cb = cp
+                has_b = true
+                break
+            }
+        }
+        if !has_a && !has_b { break }
+        if !has_a { return .Less }
+        if !has_b { return .Greater }
+        let pa: u32 = cp_collation_primary(ca)
+        let pb: u32 = cp_collation_primary(cb)
+        if pa != pb {
+            return if pa < pb { .Less } else { .Greater }
+        }
+    }
+
+    // Level 2: secondary (accents / combining marks / Kana)
+    ia = 0u64
+    ib = 0u64
+    while ia < na && ib < nb {
+        let (ca, sa) = decode_cp_step(a, ia)
+        let (cb, sb) = decode_cp_step(b, ib)
+        let sec_a: u32 = cp_secondary_rank(ca)
+        let sec_b: u32 = cp_secondary_rank(cb)
+        if sec_a != sec_b {
+            return if sec_a < sec_b { .Less } else { .Greater }
+        }
+        ia += sa
+        ib += sb
+    }
+    if ia < na { return .Greater }
+    if ib < nb { return .Less }
+
+    // Level 3: case tie-breaker (lowercase before uppercase in en_US)
+    ia = 0u64
+    ib = 0u64
+    while ia < na && ib < nb {
+        let (ca, sa) = decode_cp_step(a, ia)
+        let (cb, sb) = decode_cp_step(b, ib)
+        let ua: u32 = if is_upper_cp(ca) { 1u32 } else { 0u32 }
+        let ub: u32 = if is_upper_cp(cb) { 1u32 } else { 0u32 }
+        if ua != ub {
+            return if ua < ub { .Less } else { .Greater }
+        }
+        ia += sa
+        ib += sb
+    }
+    .Equal
+}
+
+/// Finds the next `/` offset starting from `from`, or `b.len`.
+priv fn next_slash(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = b.len
+    while i < n {
+        if b[i] == '/' {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Exact port of Repomix's `sortPaths` comparator (`filePathSort.js`):
+/// Compare segment by segment; directories come before files at each diverging segment;
+/// ties break by `cmp_locale`.
+pub fn cmp_repomix_paths(a_str: str, b_str: str) -> Ordering {
+    let a: [u8] = a_str
+    let b: [u8] = b_str
+    let sa: u64 = 0u64
+    let sb: u64 = 0u64
+    let na: u64 = a.len
+    let nb: u64 = b.len
+    while sa < na && sb < nb {
+        let ea: u64 = next_slash(a, sa)
+        let eb: u64 = next_slash(b, sb)
+        let seg_a: [u8] = a[sa..ea]
+        let seg_b: [u8] = b[sb..eb]
+        let is_last_a: bool = ea == na
+        let is_last_b: bool = eb == nb
+        let same: bool = seg_a.len == seg_b.len
+        if same {
+            for k in 0u64..seg_a.len {
+                if seg_a[k] != seg_b[k] {
+                    same = false
+                    break
+                }
+            }
+        }
+        if !same {
+            if !is_last_a && is_last_b {
+                return .Less
+            }
+            if is_last_a && !is_last_b {
+                return .Greater
+            }
+            return cmp_locale(seg_a, seg_b)
+        }
+        if is_last_a && is_last_b {
+            return .Equal
+        }
+        if is_last_a {
+            return .Less
+        }
+        if is_last_b {
+            return .Greater
+        }
+        sa = ea + 1u64
+        sb = eb + 1u64
+    }
+    na.cmp(nb)
+}
+
+pub fn sort_repomix_paths(mut paths: Vec<str>) {
+    paths.sort_by { a, b => cmp_repomix_paths(a, b) }
+}
+
+/// Renders Repomix's `<directory_structure>` string directly from sorted paths
+/// (zero intermediate heap-per-node tree allocations!).
+/// Because `sorted_paths` is already sorted directory-first in `localeCompare` order,
+/// comparing each path's segments against the previous path's segments emits the exact tree in O(N).
+pub fn render_directory_tree(sorted_paths: [str]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sorted_paths.len * 24u64)
+    let prev_segs: Vec<str> = []
+    let cur_segs: Vec<str> = []
+    for i in 0u64..sorted_paths.len {
+        let p: str = sorted_paths[i]
+        let pb: [u8] = p
+        cur_segs.clear()
+        let start: u64 = 0u64
+        let n: u64 = pb.len
+        while start <= n {
+            let end: u64 = next_slash(pb, start)
+            cur_segs.push(p[start..end].clone())
+            if end == n {
+                break
+            }
+            start = end + 1u64
+        }
+        // Find shared directory prefix length (never share the leaf filename).
+        let max_shared: u64 = if prev_segs.len() < cur_segs.len() { prev_segs.len() } else { cur_segs.len() }
+        if max_shared > 0u64 && cur_segs.len() > 0u64 && max_shared == cur_segs.len() {
+            max_shared -= 1u64
+        }
+        let shared: u64 = 0u64
+        while shared < max_shared {
+            if prev_segs[shared] == cur_segs[shared] {
+                shared += 1u64
+            } else {
+                break
+            }
+        }
+        let n_cur: u64 = cur_segs.len()
+        for d in shared..n_cur {
+            for _ in 0u64..d {
+                out.push_str("  ")
+            }
+            out.push_str(cur_segs[d])
+            if d + 1u64 < n_cur {
+                out.push_str("/\n")
+            } else {
+                out.push_byte('\n')
+            }
+        }
+        // Update prev_segs to directory prefix of current path.
+        prev_segs.clear()
+        if n_cur > 1u64 {
+            for d in 0u64..(n_cur - 1u64) {
+                prev_segs.push(cur_segs[d].clone())
+            }
+        }
+    }
+    // Match `treeToString(tree).trim()` (strip trailing newline)
+    let len: u64 = out.len()
+    while len > 0u64 && (out.view_of()[len - 1u64] == '\n' || out.view_of()[len - 1u64] == ' ') {
+        len -= 1u64
+    }
+    out.truncate(len)
+    move out
+}
+
+priv struct DirTreeNode {
+    pub name: str
+    pub is_dir: bool
+    pub children: Vec<u64>
+}
+
+priv fn sort_and_emit_dir_tree(nodes: [DirTreeNode], idx: u64, depth: u64, mut out: std.bytes.Bytes) {
+    let kids: Vec<u64> = []
+    for cid in nodes[idx].children {
+        kids.push(cid)
+    }
+    kids.sort_by { a, b =>
+        if nodes[a].is_dir != nodes[b].is_dir {
+            if nodes[a].is_dir { .Less } else { .Greater }
+        } else {
+            cmp_locale(nodes[a].name, nodes[b].name)
+        }
+    }
+    for cid in kids {
+        for _ in 0u64..depth { out.push_str("  ") }
+        out.push_str(nodes[cid].name)
+        if nodes[cid].is_dir {
+            out.push_str("/\n")
+            sort_and_emit_dir_tree(nodes, cid, depth + 1u64, mut out)
+        } else {
+            out.push_byte('\n')
+        }
+    }
+}
+
+priv fn add_tree_entry(mut nodes: Vec<DirTreeNode>, p: str, is_dir_leaf: bool) {
+    let pb: [u8] = p
+    if pb.len == 0u64 { return }
+    let cur: u64 = 0u64
+    let s0: u64 = 0u64
+    while s0 <= pb.len {
+        let e0: u64 = next_slash(pb, s0)
+        let seg: str = p[s0..e0].clone()
+        let is_last: bool = e0 == pb.len
+        let is_dir: bool = !is_last || is_dir_leaf
+        let found: Option<u64> = .None
+        for cid in nodes[cur].children {
+            if nodes[cid].name == seg && nodes[cid].is_dir == is_dir {
+                found = .Some(cid)
+                break
+            }
+        }
+        let next_id: u64 = match found {
+            .Some(id) => id
+            .None => {
+                let id: u64 = nodes.len()
+                nodes.push(DirTreeNode { name: seg, is_dir, children: [] })
+                nodes[cur].children.push(id)
+                id
+            }
+        }
+        cur = next_id
+        if is_last { break }
+        s0 = e0 + 1u64
+    }
+}
+
+/// Renders multi-root directory tree matching Repomix's `generateTreeStringWithRoots`:
+/// Each root block starts with `[rootLabel]/` followed by its indented tree, separated by a blank line.
+pub fn render_directory_tree_with_roots(root_labels: [str], files_per_root: [Vec<str>], empty_dirs_per_root: [Vec<str>]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let emitted_any: bool = false
+    for r in 0u64..root_labels.len {
+        let rf: [str] = files_per_root[r].view_of()
+        let rd: [str] = empty_dirs_per_root[r].view_of()
+        if rf.len == 0u64 && rd.len == 0u64 {
+            continue
+        }
+        if emitted_any {
+            out.push_str("\n\n")
+        }
+        emitted_any = true
+        out.push_str("[${root_labels[r]}]/")
+        let sub: std.bytes.Bytes = render_directory_tree_with_dirs(rf, rd)
+        let sv: [u8] = sub.view_of()
+        if sv.len > 0u64 {
+            let line_start: u64 = 0u64
+            for i in 0u64..(sv.len + 1u64) {
+                if i == sv.len || sv[i] == '\n' {
+                    out.push_str("\n  ")
+                    out.push_bytes(sv[line_start..i])
+                    line_start = i + 1u64
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Renders directory tree including empty directories (matching Repomix `generateFileTree` + `treeToString`).
+/// Falls back to O(N) fast path `render_directory_tree` when `empty_dirs` is empty.
+pub fn render_directory_tree_with_dirs(sorted_paths: [str], empty_dirs: [str]) -> std.bytes.Bytes {
+    if empty_dirs.len == 0u64 {
+        return render_directory_tree(sorted_paths)
+    }
+    let nodes: Vec<DirTreeNode> = []
+    nodes.push(DirTreeNode { name: "", is_dir: true, children: [] })
+    for p in sorted_paths {
+        add_tree_entry(mut nodes, p, false)
+    }
+    for d in empty_dirs {
+        add_tree_entry(mut nodes, d, true)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity((sorted_paths.len + empty_dirs.len) * 24u64)
+    sort_and_emit_dir_tree(nodes.view_of(), 0u64, 0u64, mut out)
+    let len: u64 = out.len()
+    while len > 0u64 && (out.view_of()[len - 1u64] == '\n' || out.view_of()[len - 1u64] == ' ') {
+        len -= 1u64
+    }
+    out.truncate(len)
+    move out
+}
+
+/// Fetches Git file change counts matching Repomix's `sortOutputFiles` / `execGitLogFilenames`:
+/// runs `git -C <cwd> -c core.fsmonitor= -c core.quotePath=false log --no-show-signature --no-ext-diff --no-textconv --pretty=format: --name-only -n 100`.
+/// Returns an empty map if `.git` is absent in `cwd` or `git` fails.
+pub fn fetch_git_change_counts(cwd: str, max_commits: u64) -> Map<str, u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, NativeAssets } {
+    let counts: Map<str, u64> = Map.new()
+    let git_path: str = std.path.join(cwd, ".git")
+    let has_git: bool = std.sys.Fs.exists(git_path) catch { std.sys.IoError { .. } => false }
+    if !has_git {
+        return move counts
+    }
+    let args: [str; 14] = [
+        "-C", cwd.clone(),
+        "-c", "core.fsmonitor=",
+        "-c", "core.quotePath=false",
+        "log",
+        "--no-show-signature",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--pretty=format:",
+        "--name-only",
+        "-n", "$max_commits",
+    ]
+    let .Some(stdout_str) = run_git_capture_stdout(args) else {
+        return move counts
+    }
+    let lines: Vec<str> = stdout_str.lines()
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let prev: u64 = counts.get_cloned_str(line) ?? 0u64
+        counts.insert(line.clone(), prev + 1u64)
+    }
+    move counts
+}

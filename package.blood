@@ -1,0 +1,18 @@
+Package {
+    name: "bloodmix"
+    src: "src"
+    entry: "bloodmix.main"
+    caps: [.Env, .Fs, .Process, .Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pulse", caps: [.Fs] }
+        Dep { name: "walk", caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bm_*"]
+        common: Link {
+            c_sources: ["c_src/bloodmix_native.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+        }
+    }
+}

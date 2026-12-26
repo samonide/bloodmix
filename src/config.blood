@@ -1,0 +1,1045 @@
+/// Configuration schema, CLI flag parser, JSON/JSONC/JSON5 config loader, and `--init`.
+/// Reference: Repomix 1.19.0 (`cliRun.js`, `configLoad.js`, `configSchema.js`, `sizeParse.js`).
+namespace bloodmix
+
+pub const REPOMIX_COMPAT_VERSION: str = "1.19.0"
+
+@derive(Copy, Eq, Show)
+pub enum OutputStyle {
+    Xml
+    Markdown
+    Json
+    Plain
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilePathStyle {
+    TargetRelative
+    CwdRelative
+}
+
+pub fn OutputStyle.as_str(s: OutputStyle) -> str {
+    match s {
+        .Xml => "xml"
+        .Markdown => "markdown"
+        .Json => "json"
+        .Plain => "plain"
+    }
+}
+
+pub fn OutputStyle.default_filename(s: OutputStyle) -> str {
+    match s {
+        .Xml => "repomix-output.xml"
+        .Markdown => "repomix-output.md"
+        .Json => "repomix-output.json"
+        .Plain => "repomix-output.txt"
+    }
+}
+
+pub fn parse_output_style(s: str) -> Option<OutputStyle> {
+    if s == "xml" { return .Some(.Xml) }
+    if s == "markdown" { return .Some(.Markdown) }
+    if s == "json" { return .Some(.Json) }
+    if s == "plain" { return .Some(.Plain) }
+    .None
+}
+
+pub fn parse_file_path_style(s: str) -> Option<FilePathStyle> {
+    if s == "target-relative" { return .Some(.TargetRelative) }
+    if s == "cwd-relative" { return .Some(.CwdRelative) }
+    .None
+}
+
+pub struct Config {
+    pub target_dirs: Vec<str>
+    pub output_file_path: str
+    pub output_path_explicit: bool
+    pub style: OutputStyle
+    pub file_path_style: FilePathStyle
+    pub parsable_style: bool
+    pub header_text: str
+    pub instruction_file_path: str
+    pub file_summary: bool
+    pub directory_structure: bool
+    pub files_enabled: bool
+    pub remove_comments: bool
+    pub remove_empty_lines: bool
+    pub truncate_base64: bool
+    pub show_line_numbers: bool
+    pub copy_to_clipboard: bool
+    pub include_empty_directories: bool
+    pub include_full_directory_structure: bool
+    pub split_output_bytes: u64
+    pub top_files_len: u64
+    pub token_count_tree_enabled: bool
+    pub token_count_tree_threshold: u64
+    pub token_budget: u64
+    pub git_sort_by_changes: bool
+    pub git_sort_max_commits: u64
+    pub git_include_diffs: bool
+    pub git_include_logs: bool
+    pub git_include_logs_count: u64
+    pub include_patterns: Vec<str>
+    pub ignore_custom_patterns: Vec<str>
+    pub use_gitignore: bool
+    pub use_dot_ignore: bool
+    pub use_default_patterns: bool
+    pub max_file_size: u64
+    pub enable_security_check: bool
+    pub encoding: str
+    pub stdout_mode: bool
+    pub stdin_mode: bool
+    pub quiet: bool
+    pub verbose: bool
+    pub show_version: bool
+    pub show_help: bool
+    pub init_mode: bool
+    pub global_mode: bool
+    pub config_path: str
+    pub remote_url: str
+    pub remote_branch: str
+}
+
+pub struct ConfigError {
+    pub msg: str
+    pub exit_code: u8
+}
+
+pub fn Config.defaults() -> Config {
+    Config {
+        target_dirs: []
+        output_file_path: "repomix-output.xml"
+        output_path_explicit: false
+        style: .Xml
+        file_path_style: .TargetRelative
+        parsable_style: false
+        header_text: ""
+        instruction_file_path: ""
+        file_summary: true
+        directory_structure: true
+        files_enabled: true
+        remove_comments: false
+        remove_empty_lines: false
+        truncate_base64: false
+        show_line_numbers: false
+        copy_to_clipboard: false
+        include_empty_directories: false
+        include_full_directory_structure: false
+        split_output_bytes: 0u64
+        top_files_len: 5u64
+        token_count_tree_enabled: false
+        token_count_tree_threshold: 0u64
+        token_budget: 0u64
+        git_sort_by_changes: true
+        git_sort_max_commits: 100u64
+        git_include_diffs: false
+        git_include_logs: false
+        git_include_logs_count: 50u64
+        include_patterns: []
+        ignore_custom_patterns: []
+        use_gitignore: true
+        use_dot_ignore: true
+        use_default_patterns: true
+        max_file_size: MAX_FILE_SIZE
+        enable_security_check: true
+        encoding: "o200k_base"
+        stdout_mode: false
+        stdin_mode: false
+        quiet: false
+        verbose: false
+        show_version: false
+        show_help: false
+        init_mode: false
+        global_mode: false
+        config_path: ""
+        remote_url: ""
+        remote_branch: ""
+    }
+}
+
+/// Parses unsigned decimal integer strictly (non-empty ASCII digits).
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len == 0u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' { return .None }
+        if val > 1_844_674_407_370_955_161u64 { return .None }
+        val = val * 10u64 + (c - '0').to_u64()
+    }
+    .Some(val)
+}
+
+/// Parses human size matching Repomix `parseHumanSizeToBytes`: e.g. `500kb`, `2mb`, `2.5mb` (1024-based).
+pub fn parse_human_size_to_bytes(input: str) -> u64 fails { ConfigError } {
+    let trimmed: str = input.trim()
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    let mult: u64 = 0u64
+    let num_part: str = ""
+    if lower.ends_with("kb") {
+        mult = 1024u64
+        num_part = lower[0..(lower.len() - 2u64)].trim()
+    } else if lower.ends_with("mb") {
+        mult = 1024u64 * 1024u64
+        num_part = lower[0..(lower.len() - 2u64)].trim()
+    } else {
+        fail ConfigError {
+            msg: "Invalid size: '$input'. Expected format like '500kb', '2mb', or '2.5mb' (case-insensitive)."
+            exit_code: 1u8
+        }
+    }
+    let nb: [u8] = num_part
+    if nb.len == 0u64 {
+        fail ConfigError { msg: "Invalid size: '$input'.", exit_code: 1u8 }
+    }
+    let whole: u64 = 0u64
+    let frac: u64 = 0u64
+    let frac_scale: u64 = 1u64
+    let seen_dot: bool = false
+    let digits_before: u64 = 0u64
+    let digits_after: u64 = 0u64
+    for i in 0u64..nb.len {
+        let c: u8 = nb[i]
+        if c == '.' && !seen_dot {
+            seen_dot = true
+        } else if c >= '0' && c <= '9' {
+            if !seen_dot {
+                if whole > 1_000_000_000_000u64 {
+                    fail ConfigError { msg: "Invalid size: '$input'. Value is too large.", exit_code: 1u8 }
+                }
+                whole = whole * 10u64 + (c - '0').to_u64()
+                digits_before += 1u64
+            } else {
+                if frac_scale < 1_000_000_000u64 {
+                    frac = frac * 10u64 + (c - '0').to_u64()
+                    frac_scale *= 10u64
+                }
+                digits_after += 1u64
+            }
+        } else {
+            fail ConfigError {
+                msg: "Invalid size: '$input'. Expected format like '500kb', '2mb', or '2.5mb' (case-insensitive)."
+                exit_code: 1u8
+            }
+        }
+    }
+    if digits_before == 0u64 || (seen_dot && digits_after == 0u64) {
+        fail ConfigError {
+            msg: "Invalid size: '$input'. Expected format like '500kb', '2mb', or '2.5mb' (case-insensitive)."
+            exit_code: 1u8
+        }
+    }
+    let bytes: u64 = whole * mult + (frac * mult) / frac_scale
+    if bytes == 0u64 {
+        fail ConfigError { msg: "Invalid size: '$input'. Resulting size must be at least 1 byte.", exit_code: 1u8 }
+    }
+    bytes
+}
+
+/// Splits a comma-separated pattern string into trimmed non-empty patterns (matching Repomix CLI).
+pub fn split_comma_patterns(raw: str, mut dst: Vec<str>) {
+    let b: [u8] = raw
+    let n: u64 = b.len
+    let start: u64 = 0u64
+    let brace_depth: u64 = 0u64
+    for i in 0u64..(n + 1u64) {
+        if i < n {
+            if b[i] == '{' { brace_depth += 1u64 }
+            else if b[i] == '}' && brace_depth > 0u64 { brace_depth -= 1u64 }
+        }
+        if i == n || (b[i] == ',' && brace_depth == 0u64) {
+            let seg: str = raw[start..i].trim()
+            if !seg.is_empty() {
+                dst.push(seg)
+            }
+            start = i + 1u64
+        }
+    }
+}
+
+/// Normalizes JSON5 / JSONC into strict RFC 8259 JSON so `std.json.Value.parse_bytes` can parse it.
+/// Handles `//` and `/* ... */` comments, single-quoted strings, unquoted identifier keys,
+/// `+` leading numbers, and trailing commas before `}` or `]`.
+pub fn json5_to_strict_json(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len
+    // Pass 1: strip comments, normalize single-quoted strings and unquoted keys
+    let p1: Vec<u8> = Vec.with_capacity<u8>(n + 64u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = src[i]
+        // Double-quoted string: copy verbatim (handling escapes)
+        if c == '"' {
+            p1.push('"')
+            i += 1u64
+            while i < n {
+                let ch: u8 = src[i]
+                if ch == '\\' && i + 1u64 < n {
+                    if src[i + 1u64] == '\n' {
+                        i += 2u64
+                        continue
+                    }
+                    if src[i + 1u64] == '\r' && i + 2u64 < n && src[i + 2u64] == '\n' {
+                        i += 3u64
+                        continue
+                    }
+                    p1.push('\\')
+                    p1.push(src[i + 1u64])
+                    i += 2u64
+                } else if ch == '"' {
+                    p1.push('"')
+                    i += 1u64
+                    break
+                } else {
+                    p1.push(ch)
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Single-quoted JSON5 string -> double-quoted JSON string
+        if c == '\'' {
+            p1.push('"')
+            i += 1u64
+            while i < n {
+                let ch: u8 = src[i]
+                if ch == '\\' && i + 1u64 < n {
+                    let nx: u8 = src[i + 1u64]
+                    if nx == '\'' {
+                        p1.push('\'')
+                    } else if nx == '\n' {
+                        // JSON5 line continuation
+                    } else if nx == '\r' && i + 2u64 < n && src[i + 2u64] == '\n' {
+                        i += 3u64
+                        continue
+                    } else {
+                        p1.push('\\')
+                        p1.push(nx)
+                    }
+                    i += 2u64
+                } else if ch == '\'' {
+                    p1.push('"')
+                    i += 1u64
+                    break
+                } else if ch == '"' {
+                    p1.push('\\')
+                    p1.push('"')
+                    i += 1u64
+                } else {
+                    p1.push(ch)
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Line comment `//...`
+        if c == '/' && i + 1u64 < n && src[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && src[i] != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        // Block comment `/* ... */`
+        if c == '/' && i + 1u64 < n && src[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(src[i] == '*' && src[i + 1u64] == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                i += 2u64
+            }
+            continue
+        }
+        // Unquoted JSON5 object key (identifier followed by optional ws and `:`)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' {
+            let start: u64 = i
+            let j: u64 = i + 1u64
+            while j < n {
+                let ch: u8 = src[j]
+                if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$' {
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            // Look ahead past whitespace (and comments) for `:`
+            let k: u64 = j
+            while k < n && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r' || src[k] == '\n') {
+                k += 1u64
+            }
+            if k < n && src[k] == ':' {
+                p1.push('"')
+                p1.push_bytes(src[start..j])
+                p1.push('"')
+                i = j
+                continue
+            }
+            p1.push_bytes(src[start..j])
+            i = j
+            continue
+        }
+        p1.push(c)
+        i += 1u64
+    }
+
+    // Pass 2: strip trailing commas before `}` or `]` outside strings
+    let pv: [u8] = p1.view_of()
+    let pn: u64 = pv.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(pn)
+    let j: u64 = 0u64
+    let in_str: bool = false
+    while j < pn {
+        let c: u8 = pv[j]
+        if in_str {
+            out.push(c)
+            if c == '\\' && j + 1u64 < pn {
+                out.push(pv[j + 1u64])
+                j += 2u64
+                continue
+            }
+            if c == '"' { in_str = false }
+            j += 1u64
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            out.push(c)
+            j += 1u64
+            continue
+        }
+        if c == ',' {
+            let k: u64 = j + 1u64
+            while k < pn && (pv[k] == ' ' || pv[k] == '\t' || pv[k] == '\r' || pv[k] == '\n') {
+                k += 1u64
+            }
+            if k < pn && (pv[k] == '}' || pv[k] == ']') {
+                j += 1u64
+                continue
+            }
+        }
+        out.push(c)
+        j += 1u64
+    }
+    move out
+}
+
+priv fn is_executable_config_ext(p: str) -> bool {
+    let l: str = std.text.ascii_lower_str(p)
+    l.ends_with(".ts") || l.ends_with(".mts") || l.ends_with(".cts")
+        || l.ends_with(".js") || l.ends_with(".mjs") || l.ends_with(".cjs")
+}
+
+priv fn get_global_config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return std.path.join(xdg, "repomix")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return std.path.join(std.path.join(home, ".config"), "repomix")
+    }
+    ""
+}
+
+priv fn find_config_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let names: [str; 9] = [
+        "repomix.config.ts", "repomix.config.mts", "repomix.config.cts",
+        "repomix.config.js", "repomix.config.mjs", "repomix.config.cjs",
+        "repomix.config.json5", "repomix.config.jsonc", "repomix.config.json",
+    ]
+    for nm in names {
+        let p: str = std.path.join(dir, nm)
+        let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(p)
+        if st is .Ok(s) && s.kind is std.sys.FileKind.File {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn apply_json_config(mut cfg: Config, root: std.json.Value) fails { ConfigError } {
+    if !root.is_object() {
+        fail ConfigError { msg: "Invalid config file: top-level value must be a JSON object.", exit_code: 1u8 }
+    }
+    if root.get_view("input") is .Some(inp) && inp.is_object() {
+        if inp.get_view("maxFileSize") is .Some(v) {
+            if v.as_u64() is .Some(sz) && sz > 0u64 {
+                cfg.max_file_size = sz
+            }
+        }
+        if inp.get_view("processors") is .Some(pv) && pv.is_array() && pv.len() > 0u64 {
+            fail ConfigError { msg: "Config option 'input.processors' is not supported in bloodmix.", exit_code: 1u8 }
+        }
+    }
+    if root.get_view("output") is .Some(out) && out.is_object() {
+        if out.get_view("style") is .Some(v) && v.as_str() is .Some(st) {
+            let .Some(parsed) = parse_output_style(st) else {
+                fail ConfigError { msg: "Invalid output.style in config: '$st'", exit_code: 1u8 }
+            }
+            cfg.style = parsed
+            if !cfg.output_path_explicit {
+                cfg.output_file_path = parsed.default_filename()
+            }
+        }
+        if out.get_view("filePath") is .Some(v) && v.as_str() is .Some(fp) {
+            cfg.output_file_path = fp
+            cfg.output_path_explicit = true
+        }
+        if out.get_view("filePathStyle") is .Some(v) && v.as_str() is .Some(fps) {
+            let .Some(parsed) = parse_file_path_style(fps) else {
+                fail ConfigError { msg: "Invalid output.filePathStyle in config: '$fps'", exit_code: 1u8 }
+            }
+            cfg.file_path_style = parsed
+        }
+        if out.get_view("parsableStyle") is .Some(v) && v.as_bool() is .Some(b) { cfg.parsable_style = b }
+        if out.get_view("headerText") is .Some(v) && v.as_str() is .Some(s) { cfg.header_text = s }
+        if out.get_view("instructionFilePath") is .Some(v) && v.as_str() is .Some(s) { cfg.instruction_file_path = s }
+        if out.get_view("fileSummary") is .Some(v) && v.as_bool() is .Some(b) { cfg.file_summary = b }
+        if out.get_view("directoryStructure") is .Some(v) && v.as_bool() is .Some(b) { cfg.directory_structure = b }
+        if out.get_view("files") is .Some(v) && v.as_bool() is .Some(b) { cfg.files_enabled = b }
+        if out.get_view("removeComments") is .Some(v) && v.as_bool() is .Some(b) { cfg.remove_comments = b }
+        if out.get_view("removeEmptyLines") is .Some(v) && v.as_bool() is .Some(b) { cfg.remove_empty_lines = b }
+        if out.get_view("compress") is .Some(v) && v.as_bool() is .Some(b) && b {
+            fail ConfigError { msg: "Config option 'output.compress' (--compress) is not supported in bloodmix.", exit_code: 1u8 }
+        }
+        if out.get_view("patterns") is .Some(pv) && pv.is_array() && pv.len() > 0u64 {
+            fail ConfigError { msg: "Config option 'output.patterns' is not supported in bloodmix.", exit_code: 1u8 }
+        }
+        if out.get_view("topFilesLength") is .Some(v) && v.as_u64() is .Some(n) { cfg.top_files_len = n }
+        if out.get_view("showLineNumbers") is .Some(v) && v.as_bool() is .Some(b) { cfg.show_line_numbers = b }
+        if out.get_view("truncateBase64") is .Some(v) && v.as_bool() is .Some(b) { cfg.truncate_base64 = b }
+        if out.get_view("copyToClipboard") is .Some(v) && v.as_bool() is .Some(b) { cfg.copy_to_clipboard = b }
+        if out.get_view("includeEmptyDirectories") is .Some(v) && v.as_bool() is .Some(b) { cfg.include_empty_directories = b }
+        if out.get_view("includeFullDirectoryStructure") is .Some(v) && v.as_bool() is .Some(b) { cfg.include_full_directory_structure = b }
+        if out.get_view("splitOutput") is .Some(v) && v.as_u64() is .Some(sz) { cfg.split_output_bytes = sz }
+        if out.get_view("tokenBudget") is .Some(v) && v.as_u64() is .Some(b) { cfg.token_budget = b }
+        if out.get_view("tokenCountTree") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.token_count_tree_enabled = b
+                cfg.token_count_tree_threshold = 0u64
+            } else if v.as_u64() is .Some(t) {
+                cfg.token_count_tree_enabled = true
+                cfg.token_count_tree_threshold = t
+            } else if v.as_str() is .Some(s) {
+                if parse_u64_strict(s) is .Some(t) {
+                    cfg.token_count_tree_enabled = true
+                    cfg.token_count_tree_threshold = t
+                }
+            }
+        }
+        if out.get_view("git") is .Some(g) && g.is_object() {
+            if g.get_view("sortByChanges") is .Some(v) && v.as_bool() is .Some(b) { cfg.git_sort_by_changes = b }
+            if g.get_view("sortByChangesMaxCommits") is .Some(v) && v.as_u64() is .Some(n) { cfg.git_sort_max_commits = n }
+            if g.get_view("includeDiffs") is .Some(v) && v.as_bool() is .Some(b) { cfg.git_include_diffs = b }
+            if g.get_view("includeLogs") is .Some(v) && v.as_bool() is .Some(b) { cfg.git_include_logs = b }
+            if g.get_view("includeLogsCount") is .Some(v) {
+                let .Some(n) = v.as_u64() else {
+                    fail ConfigError { msg: "Invalid value for output.git.includeLogsCount: must be a positive integer (>= 1).", exit_code: 1u8 }
+                }
+                if n == 0u64 {
+                    fail ConfigError { msg: "Invalid value for output.git.includeLogsCount: Expected >=1 but received 0", exit_code: 1u8 }
+                }
+                cfg.git_include_logs_count = n
+            }
+        }
+    }
+    if root.get_view("include") is .Some(inc) && inc.is_array() {
+        cfg.include_patterns.clear()
+        for k in 0u64..inc.len() {
+            if inc.at_view(k) is .Some(el) && el.as_str() is .Some(s) {
+                cfg.include_patterns.push(s)
+            }
+        }
+    }
+    if root.get_view("ignore") is .Some(ig) && ig.is_object() {
+        if ig.get_view("useGitignore") is .Some(v) && v.as_bool() is .Some(b) { cfg.use_gitignore = b }
+        if ig.get_view("useDotIgnore") is .Some(v) && v.as_bool() is .Some(b) { cfg.use_dot_ignore = b }
+        if ig.get_view("useDefaultPatterns") is .Some(v) && v.as_bool() is .Some(b) { cfg.use_default_patterns = b }
+        if ig.get_view("customPatterns") is .Some(arr) && arr.is_array() {
+            cfg.ignore_custom_patterns.clear()
+            for k in 0u64..arr.len() {
+                if arr.at_view(k) is .Some(el) && el.as_str() is .Some(s) {
+                    cfg.ignore_custom_patterns.push(s)
+                }
+            }
+        }
+    }
+    if root.get_view("security") is .Some(sec) && sec.is_object() {
+        if sec.get_view("enableSecurityCheck") is .Some(v) && v.as_bool() is .Some(b) { cfg.enable_security_check = b }
+    }
+    if root.get_view("tokenCount") is .Some(tc) && tc.is_object() {
+        if tc.get_view("encoding") is .Some(v) && v.as_str() is .Some(enc) {
+            if !is_supported_encoding(enc) {
+                fail ConfigError {
+                    msg: "Invalid tokenCount.encoding: '$enc'. Supported: o200k_base, cl100k_base, p50k_base, p50k_edit, r50k_base"
+                    exit_code: 1u8
+                }
+            }
+            cfg.encoding = enc
+        }
+    }
+}
+
+/// Loads a config file from `path` (rejecting JS/TS configs with a clear error).
+pub fn load_config_file(path: str, mut cfg: Config) needs { std.sys.Fs } fails { ConfigError } {
+    if is_executable_config_ext(path) {
+        fail ConfigError {
+            msg: "JS/TS config files are not supported in bloodmix ('$path'). Use repomix.config.json, .jsonc, or .json5."
+            exit_code: 1u8
+        }
+    }
+    let raw: Vec<u8> = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { msg: "Config file not found at $path", exit_code: 1u8 }
+    }
+    let strict: Vec<u8> = json5_to_strict_json(raw.view_of())
+    let val: std.json.Value = std.json.Value.parse_bytes(strict.view_of()) catch {
+        std.json.Bad { .. } => fail ConfigError { msg: "Failed to parse config file '$path' as JSON/JSONC/JSON5.", exit_code: 1u8 }
+    }
+    apply_json_config(mut cfg, val)?
+}
+
+/// Discovers and loads local or global config file (when `skip_local` is true, e.g. `--remote`,
+/// remote local config is ignored for security just like Repomix default).
+pub fn load_discovered_config(cwd: str, explicit_path: str, skip_local: bool, mut cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    if !explicit_path.is_empty() {
+        load_config_file(explicit_path, mut cfg)?
+        return
+    }
+    if !skip_local {
+        if find_config_in_dir(cwd) is .Some(local_p) {
+            load_config_file(local_p, mut cfg)?
+            return
+        }
+    }
+    let gdir: str = get_global_config_dir()
+    if find_config_in_dir(gdir) is .Some(global_p) {
+        load_config_file(global_p, mut cfg)?
+    }
+}
+
+/// Writes a default `repomix.config.json` matching Repomix 1.19.0 `--init` (local or `--global`).
+pub fn run_init_config(cwd: str, is_global: bool) -> str needs { std.sys.Env, std.sys.Fs, NativeAssets } fails { ConfigError } {
+    let dir: str = if is_global {
+        let gd: str = get_global_config_dir()
+        if gd.is_empty() {
+            fail ConfigError { msg: "Cannot resolve global config directory (HOME / XDG_CONFIG_HOME unset).", exit_code: 1u8 }
+        }
+        gd
+    } else {
+        cwd.clone()
+    }
+    let target: str = std.path.join(dir, "repomix.config.json")
+    let content: str = "{\n  \"$$schema\": \"https://repomix.com/schemas/latest/schema.json\",\n  \"input\": {\n    \"maxFileSize\": 52428800\n  },\n  \"output\": {\n    \"filePath\": \"repomix-output.xml\",\n    \"style\": \"xml\",\n    \"parsableStyle\": false,\n    \"fileSummary\": true,\n    \"directoryStructure\": true,\n    \"files\": true,\n    \"removeComments\": false,\n    \"removeEmptyLines\": false,\n    \"compress\": false,\n    \"topFilesLength\": 5,\n    \"showLineNumbers\": false,\n    \"truncateBase64\": false,\n    \"copyToClipboard\": false,\n    \"includeFullDirectoryStructure\": false,\n    \"tokenCountTree\": false,\n    \"git\": {\n      \"sortByChanges\": true,\n      \"sortByChangesMaxCommits\": 100,\n      \"includeDiffs\": false,\n      \"includeLogs\": false,\n      \"includeLogsCount\": 50\n    }\n  },\n  \"include\": [],\n  \"ignore\": {\n    \"useGitignore\": true,\n    \"useDefaultPatterns\": true,\n    \"customPatterns\": []\n  },\n  \"security\": {\n    \"enableSecurityCheck\": true\n  },\n  \"tokenCount\": {\n    \"encoding\": \"o200k_base\"\n  }\n}\n"
+    if write_output_file_safe(target, content) is .Err(e) {
+        fail ConfigError { msg: e, exit_code: 1u8 }
+    }
+    target
+}
+
+/// Two-pass CLI + config loader:
+/// 1) Pre-scans args for `-c/--config`, `--remote`, `--init`, `--global`, `-h/--help`, `-v/--version`,
+///    and rejects unsupported flags loudly.
+/// 2) Loads config file (unless `--init`, `--help`, `--version`).
+/// 3) Applies all CLI flags on top of config file values (CLI overrides config).
+pub fn resolve_cli_and_config(args: [str], cwd: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    // Pass 1: quick check for help/version/init/config_path/remote
+    let early_config_path: str = ""
+    let is_remote: bool = false
+    let is_init: bool = false
+    let is_global: bool = false
+    let is_help: bool = false
+    let is_version: bool = false
+
+    let n: u64 = args.len
+    let i: u64 = 0u64
+    while i < n {
+        let a: str = args[i]
+        if a == "-h" || a == "--help" { is_help = true; i += 1u64 }
+        else if a == "-v" || a == "--version" { is_version = true; i += 1u64 }
+        else if a == "--init" { is_init = true; i += 1u64 }
+        else if a == "--global" { is_global = true; i += 1u64 }
+        else if a == "-c" || a == "--config" {
+            if i + 1u64 >= n { fail ConfigError { msg: "missing value for -c/--config", exit_code: 1u8 } }
+            early_config_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--config=") {
+            early_config_path = a[9..a.len()].clone()
+            i += 1u64
+        } else if a == "--remote" {
+            is_remote = true
+            i += 2u64
+        } else if a.starts_with("--remote=") {
+            is_remote = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let cfg: Config = Config.defaults()
+    if is_help {
+        cfg.show_help = true
+        return move cfg
+    }
+    if is_version {
+        cfg.show_version = true
+        return move cfg
+    }
+    if is_init {
+        cfg.init_mode = true
+        cfg.global_mode = is_global
+        return move cfg
+    }
+
+    // Load config file (skip local config if --remote)
+    load_discovered_config(cwd, early_config_path, is_remote, mut cfg)?
+
+    // Pass 2: apply all CLI flags (CLI wins over config)
+    let cli_style_set: bool = false
+    let cli_output_set: bool = false
+    i = 0u64
+    while i < n {
+        let a: str = args[i]
+        // Unsupported flags fail loudly (never silently ignored)
+        if a == "--compress" {
+            fail ConfigError { msg: "unsupported flag '--compress': Tree-sitter code compression is not yet enabled in bloodmix.", exit_code: 1u8 }
+        } else if a == "--remote-trust-config" {
+            fail ConfigError { msg: "unsupported flag '--remote-trust-config': remote repository configs are ignored for security in bloodmix.", exit_code: 1u8 }
+        } else if a == "--mcp" || a == "--sandbox" || a.starts_with("--sandbox=") {
+            fail ConfigError { msg: "unsupported flag '$a': MCP server mode is not included in bloodmix v1.", exit_code: 1u8 }
+        } else if a == "--skill-generate" || a.starts_with("--skill-generate=")
+            || a == "--skill-project-name" || a.starts_with("--skill-project-name=")
+            || a == "--skill-output" || a.starts_with("--skill-output=")
+        {
+            fail ConfigError { msg: "unsupported flag '$a': skill generation is not included in bloodmix v1.", exit_code: 1u8 }
+        } else if a == "-w" || a == "--watch" {
+            fail ConfigError { msg: "unsupported flag '$a': watch mode is not included in bloodmix v1.", exit_code: 1u8 }
+        } else if a == "-f" || a == "--force" {
+            fail ConfigError { msg: "unsupported flag '$a': interactive confirmation prompts (skill overwrite / remote config trust) are not in bloodmix v1.", exit_code: 1u8 }
+        } else if a == "--verbose" {
+            cfg.verbose = true
+            i += 1u64
+        } else if a == "--quiet" || a == "-q" {
+            cfg.quiet = true
+            i += 1u64
+        } else if a == "--stdout" {
+            cfg.stdout_mode = true
+            i += 1u64
+        } else if a == "--stdin" {
+            cfg.stdin_mode = true
+            i += 1u64
+        } else if a == "--copy" {
+            cfg.copy_to_clipboard = true
+            i += 1u64
+        } else if a == "--token-count-tree" {
+            cfg.token_count_tree_enabled = true
+            if i + 1u64 < n && !args[i + 1u64].starts_with("-") {
+                if parse_u64_strict(args[i + 1u64]) is .Some(thr) {
+                    cfg.token_count_tree_threshold = thr
+                    i += 2u64
+                    continue
+                }
+            }
+            cfg.token_count_tree_threshold = 0u64
+            i += 1u64
+        } else if a.starts_with("--token-count-tree=") {
+            let v: str = a[19..a.len()].clone()
+            cfg.token_count_tree_enabled = true
+            if v == "true" || v.is_empty() {
+                cfg.token_count_tree_threshold = 0u64
+            } else if v == "false" {
+                cfg.token_count_tree_enabled = false
+            } else if parse_u64_strict(v) is .Some(thr) {
+                cfg.token_count_tree_threshold = thr
+            } else {
+                fail ConfigError { msg: "Invalid value for --token-count-tree: '$v'", exit_code: 1u8 }
+            }
+            i += 1u64
+        } else if a == "--top-files-len" || a.starts_with("--top-files-len=") {
+            let v: str = if a.starts_with("--top-files-len=") {
+                i += 1u64
+                a[16..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --top-files-len", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            let .Some(num) = parse_u64_strict(v) else {
+                fail ConfigError { msg: "Invalid number for --top-files-len: '$v'", exit_code: 1u8 }
+            }
+            cfg.top_files_len = num
+        } else if a == "-o" || a == "--output" || a.starts_with("--output=") {
+            let v: str = if a.starts_with("--output=") {
+                i += 1u64
+                a[9..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for -o/--output", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            cfg.output_file_path = v
+            cfg.output_path_explicit = true
+            cli_output_set = true
+            if cfg.output_file_path == "-" {
+                cfg.stdout_mode = true
+            }
+        } else if a == "--style" || a.starts_with("--style=") {
+            let v: str = if a.starts_with("--style=") {
+                i += 1u64
+                a[8..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --style", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            let .Some(st) = parse_output_style(v) else {
+                fail ConfigError { msg: "Invalid style: '$v'. Allowed values: xml, markdown, json, plain", exit_code: 1u8 }
+            }
+            cfg.style = st
+            cli_style_set = true
+        } else if a == "--output-file-path-style" || a.starts_with("--output-file-path-style=") {
+            let v: str = if a.starts_with("--output-file-path-style=") {
+                i += 1u64
+                a[25..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --output-file-path-style", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            let .Some(fps) = parse_file_path_style(v) else {
+                fail ConfigError { msg: "Invalid --output-file-path-style: '$v'. Allowed: target-relative, cwd-relative", exit_code: 1u8 }
+            }
+            cfg.file_path_style = fps
+        } else if a == "--parsable-style" {
+            cfg.parsable_style = true
+            i += 1u64
+        } else if a == "--output-show-line-numbers" {
+            cfg.show_line_numbers = true
+            i += 1u64
+        } else if a == "--no-file-summary" {
+            cfg.file_summary = false
+            i += 1u64
+        } else if a == "--no-directory-structure" {
+            cfg.directory_structure = false
+            i += 1u64
+        } else if a == "--no-files" {
+            cfg.files_enabled = false
+            i += 1u64
+        } else if a == "--remove-comments" {
+            cfg.remove_comments = true
+            i += 1u64
+        } else if a == "--remove-empty-lines" {
+            cfg.remove_empty_lines = true
+            i += 1u64
+        } else if a == "--truncate-base64" {
+            cfg.truncate_base64 = true
+            i += 1u64
+        } else if a == "--header-text" || a.starts_with("--header-text=") {
+            let v: str = if a.starts_with("--header-text=") {
+                i += 1u64
+                a[14..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --header-text", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            cfg.header_text = v
+        } else if a == "--instruction-file-path" || a.starts_with("--instruction-file-path=") {
+            let v: str = if a.starts_with("--instruction-file-path=") {
+                i += 1u64
+                a[24..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --instruction-file-path", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            cfg.instruction_file_path = v
+        } else if a == "--split-output" || a.starts_with("--split-output=") {
+            let v: str = if a.starts_with("--split-output=") {
+                i += 1u64
+                a[15..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --split-output", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            cfg.split_output_bytes = parse_human_size_to_bytes(v)?
+        } else if a == "--include-empty-directories" {
+            cfg.include_empty_directories = true
+            i += 1u64
+        } else if a == "--include-full-directory-structure" {
+            cfg.include_full_directory_structure = true
+            i += 1u64
+        } else if a == "--no-git-sort-by-changes" {
+            cfg.git_sort_by_changes = false
+            i += 1u64
+        } else if a == "--include-diffs" {
+            cfg.git_include_diffs = true
+            i += 1u64
+        } else if a == "--include-logs" {
+            cfg.git_include_logs = true
+            i += 1u64
+        } else if a == "--include-logs-count" || a.starts_with("--include-logs-count=") {
+            let v: str = if a.starts_with("--include-logs-count=") {
+                i += 1u64
+                a[21..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --include-logs-count", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            let .Some(num) = parse_u64_strict(v) else {
+                fail ConfigError { msg: "Invalid number for --include-logs-count: '$v'. Must be a positive integer (>= 1).", exit_code: 1u8 }
+            }
+            if num == 0u64 {
+                fail ConfigError { msg: "Invalid value for --include-logs-count: Expected >=1 but received 0", exit_code: 1u8 }
+            }
+            cfg.git_include_logs_count = num
+        } else if a == "--include" || a.starts_with("--include=") {
+            let v: str = if a.starts_with("--include=") {
+                i += 1u64
+                a[10..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --include", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            split_comma_patterns(v, mut cfg.include_patterns)
+        } else if a == "-i" || a == "--ignore" || a.starts_with("--ignore=") {
+            let v: str = if a.starts_with("--ignore=") {
+                i += 1u64
+                a[9..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for -i/--ignore", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            split_comma_patterns(v, mut cfg.ignore_custom_patterns)
+        } else if a == "--no-gitignore" {
+            cfg.use_gitignore = false
+            i += 1u64
+        } else if a == "--no-dot-ignore" {
+            cfg.use_dot_ignore = false
+            i += 1u64
+        } else if a == "--no-default-patterns" {
+            cfg.use_default_patterns = false
+            i += 1u64
+        } else if a == "--no-security-check" {
+            cfg.enable_security_check = false
+            i += 1u64
+        } else if a == "--token-count-encoding" || a.starts_with("--token-count-encoding=") {
+            let v: str = if a.starts_with("--token-count-encoding=") {
+                i += 1u64
+                a[23..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --token-count-encoding", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            if !is_supported_encoding(v) {
+                fail ConfigError {
+                    msg: "Invalid tokenCountEncoding: '$v'. Supported encodings: o200k_base, cl100k_base, p50k_base, p50k_edit, r50k_base"
+                    exit_code: 1u8
+                }
+            }
+            cfg.encoding = v
+        } else if a == "--token-budget" || a.starts_with("--token-budget=") {
+            let v: str = if a.starts_with("--token-budget=") {
+                i += 1u64
+                a[15..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --token-budget", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            let .Some(num) = parse_u64_strict(v) else {
+                fail ConfigError { msg: "Invalid number for --token-budget: '$v'", exit_code: 1u8 }
+            }
+            if num == 0u64 {
+                fail ConfigError { msg: "Invalid number for --token-budget: must be >= 1", exit_code: 1u8 }
+            }
+            cfg.token_budget = num
+        } else if a == "-c" || a == "--config" {
+            cfg.config_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--config=") {
+            cfg.config_path = a[9..a.len()].clone()
+            i += 1u64
+        } else if a == "--remote" || a.starts_with("--remote=") {
+            let v: str = if a.starts_with("--remote=") {
+                i += 1u64
+                a[9..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --remote", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            cfg.remote_url = v
+        } else if a == "--remote-branch" || a.starts_with("--remote-branch=") {
+            let v: str = if a.starts_with("--remote-branch=") {
+                i += 1u64
+                a[16..a.len()].clone()
+            } else {
+                if i + 1u64 >= n { fail ConfigError { msg: "missing value for --remote-branch", exit_code: 1u8 } }
+                let s: str = args[i + 1u64].clone()
+                i += 2u64
+                s
+            }
+            cfg.remote_branch = v
+        } else if a == "--global" {
+            cfg.global_mode = true
+            i += 1u64
+        } else if a == "--" {
+            i += 1u64
+            while i < n {
+                cfg.target_dirs.push(args[i].clone())
+                i += 1u64
+            }
+        } else if a.starts_with("-") {
+            fail ConfigError { msg: "unknown flag: $a", exit_code: 1u8 }
+        } else {
+            cfg.target_dirs.push(a.clone())
+            i += 1u64
+        }
+    }
+
+    // If --style was passed on CLI without explicit -o (and config didn't set filePath), update default filename
+    if cli_style_set && !cli_output_set && !cfg.output_path_explicit {
+        cfg.output_file_path = cfg.style.default_filename()
+    }
+    if cfg.output_file_path == "-" {
+        cfg.stdout_mode = true
+    }
+    if cfg.stdin_mode {
+        if cfg.target_dirs.len() > 1u64 || (cfg.target_dirs.len() == 1u64 && cfg.target_dirs[0] != ".") {
+            fail ConfigError {
+                msg: "When using --stdin, do not specify directory arguments. File paths will be read from stdin."
+                exit_code: 1u8
+            }
+        }
+    }
+    if cfg.target_dirs.len() == 0u64 {
+        cfg.target_dirs.push(".")
+    }
+    // Validate conflicting options (matching Repomix validateConflictingOptions)
+    if cfg.split_output_bytes > 0u64 && cfg.stdout_mode {
+        fail ConfigError { msg: "Cannot use --split-output together with --stdout or -o -.", exit_code: 1u8 }
+    }
+    if cfg.stdout_mode {
+        cfg.quiet = true
+    }
+    move cfg
+}

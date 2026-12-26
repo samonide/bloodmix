@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "third_party/pulse", "third_party/walk"]
+    toolchain: "0.0.23"
+}

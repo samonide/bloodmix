@@ -1,0 +1,1320 @@
+/// Content transforms matching Repomix 1.19.0 (`fileManipulate.js`, `truncateBase64.js`, `fileProcess.js`)
+/// and `@repomix/strip-comments` 2.6.0 (MIT):
+/// - `--remove-comments` (all 39 supported extensions, faithful to strip-comments parse/compile quirks)
+/// - `--truncate-base64` (data URIs >= 40 chars and standalone base64 >= 256 chars)
+/// - `--remove-empty-lines` (on the 39 supported extensions, matching Repomix)
+/// - `--output-show-line-numbers` (1-based right-aligned line numbers after trim)
+namespace bloodmix
+
+@derive(Copy, Eq)
+priv enum CommentLang {
+    None
+    Js            // javascript (c, h, cpp, hpp, cc, cxx, cs, dart, java, js, jsx, mjs, cjs, mjsx, kt, rs, sol, ts, tsx, mts, cts, mtsx)
+    Go            // javascript with //go: negative lookahead
+    Swift         // javascript with nested block comments
+    Css           // strip.block with javascript rules (block only, no line comments)
+    CssPreproc    // mask unquoted url(...), strip with sass (javascript rules), restore
+    Html          // <!-- ... --> (html, xml)
+    Php           // javascript with (#|//).*?(?=\?>|\n)
+    Python        // # and line-start """ / '''
+    Ruby          // # and =begin / =end
+    Sql           // -- (ada/sql)
+    Shell         // HashCommentManipulator('shell')
+    Yaml          // HashCommentManipulator('yaml')
+    Sfc           // Vue / Svelte SfcManipulator
+}
+
+priv fn comment_lang_for(file_path: str) -> CommentLang {
+    let ext: str = ext_lower(file_path)
+    if ext == "c" || ext == "h" || ext == "hpp" || ext == "cpp" || ext == "cc" || ext == "cxx"
+        || ext == "cs" || ext == "dart" || ext == "java" || ext == "js" || ext == "jsx"
+        || ext == "mjs" || ext == "cjs" || ext == "mjsx" || ext == "kt" || ext == "rs"
+        || ext == "sol" || ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts" || ext == "mtsx"
+    {
+        return .Js
+    }
+    if ext == "go" { return .Go }
+    if ext == "swift" { return .Swift }
+    if ext == "css" { return .Css }
+    if ext == "less" || ext == "sass" || ext == "scss" { return .CssPreproc }
+    if ext == "html" || ext == "xml" { return .Html }
+    if ext == "php" { return .Php }
+    if ext == "py" { return .Python }
+    if ext == "rb" { return .Ruby }
+    if ext == "sql" { return .Sql }
+    if ext == "sh" { return .Shell }
+    if ext == "yaml" || ext == "yml" { return .Yaml }
+    if ext == "vue" || ext == "svelte" { return .Sfc }
+    .None
+}
+
+pub fn has_file_manipulator(file_path: str) -> bool {
+    !(comment_lang_for(file_path) is .None)
+}
+
+// ---------- UTF-8 & JS whitespace helpers ----------
+
+priv fn tf_is_js_ws(cp: u32) -> bool {
+    if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x0Du32 {
+        return true
+    }
+    if cp == 0xA0u32 || cp == 0xFEFFu32 || cp == 0x1680u32 || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+    {
+        return true
+    }
+    cp >= 0x2000u32 && cp <= 0x200Au32
+}
+
+priv fn tf_decode_utf8_at(b: [u8], i: u64) -> (u32, u64) {
+    let c: u8 = b[i]
+    if c < 0x80u8 {
+        return (c.to_u32(), 1u64)
+    }
+    if c < 0xE0u8 && i + 1u64 < b.len {
+        let cp: u32 = ((c & 0x1Fu8).to_u32() << 6u32) | (b[i + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if c < 0xF0u8 && i + 2u64 < b.len {
+        let cp: u32 = ((c & 0x0Fu8).to_u32() << 12u32)
+            | ((b[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[i + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if i + 3u64 < b.len {
+        let cp: u32 = ((c & 0x07u8).to_u32() << 18u32)
+            | ((b[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((b[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[i + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+/// JS line terminator check (`.` in JS regex without `/s` stops at these).
+priv fn is_js_line_term(b: [u8], i: u64) -> bool {
+    let c: u8 = b[i]
+    if c == '\n' || c == '\r' { return true }
+    if c == 0xE2u8 && i + 2u64 < b.len && b[i + 1u64] == 0x80u8
+        && (b[i + 2u64] == 0xA8u8 || b[i + 2u64] == 0xA9u8)
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_ascii_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn tf_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn all_js_ws(b: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = b.len
+    while i < n {
+        if b[i] < 0x80u8 {
+            let c: u8 = b[i]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Bu8 || c == 0x0Cu8 {
+                i += 1u64
+                continue
+            }
+            return false
+        }
+        let (cp, step) = tf_decode_utf8_at(b, i)
+        if !tf_is_js_ws(cp) { return false }
+        i += step
+    }
+    true
+}
+
+/// Trims trailing JS Unicode whitespace on each `\n`-delimited line (matching Repomix `rtrimLines`).
+priv fn rtrim_lines(b: [u8]) -> Vec<u8> {
+    let n: u64 = b.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || b[i] == '\n' {
+            let end: u64 = i
+            while end > line_start {
+                let c: u8 = b[end - 1u64]
+                if c < 0x80u8 {
+                    if c == ' ' || c == '\t' || c == '\r' || c == 0x0Bu8 || c == 0x0Cu8 {
+                        end -= 1u64
+                        continue
+                    }
+                    break
+                }
+                let cp_start: u64 = end - 1u64
+                while cp_start > line_start && (b[cp_start] & 0xC0u8) == 0x80u8 {
+                    cp_start -= 1u64
+                }
+                let (cp, _) = tf_decode_utf8_at(b, cp_start)
+                if tf_is_js_ws(cp) {
+                    end = cp_start
+                    continue
+                }
+                break
+            }
+            out.push_bytes(b[line_start..end])
+            if i < n {
+                out.push('\n')
+            }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    move out
+}
+
+// ---------- Exact port of @repomix/strip-comments 2.6.0 (lib/parse.js + compile.js) ----------
+
+/// Matches the special-character set in `parse.js` `SKIP_REGEX`.
+priv fn is_special_byte(b: [u8], i: u64) -> bool {
+    let c: u8 = b[i]
+    if c == '\n' || c == '\r' || c == '\\' || c == '\'' || c == '"' || c == '`'
+        || c == '/' || c == '*' || c == '-' || c == '#' || c == '(' || c == '{'
+        || c == '%' || c == '=' || c == ']' || c == '<' || c == '>'
+    {
+        return true
+    }
+    // APL lamp ⍝ (U+235D, UTF-8: E2 8D 9D)
+    c == 0xE2u8 && i + 2u64 < b.len && b[i + 1u64] == 0x8Du8 && b[i + 2u64] == 0x9Du8
+}
+
+priv fn quote_slot(q: u8) -> u64 {
+    if q == '\'' { 0u64 } else if q == '"' { 1u64 } else { 2u64 }
+}
+
+/// Exact O(N) equivalent of JS `/(['"`])((?:\\\1|[^\1])+?)(\1)/y`, where `[^\1]` is `[^\x01]`.
+/// When `\\\1` occurs without a later unescaped closing quote, JS lazy backtracking splits
+/// the last `\\\1` into `\` + closing quote. `fail_end[slot]` prevents quadratic rescans.
+priv fn match_quoted_string_quirky(b: [u8], pos: u64, mut fail_end: [u64; 3]) -> Option<u64> {
+    let n: u64 = b.len
+    if pos + 2u64 >= n { return .None }
+    let q: u8 = b[pos]
+    if q != '\'' && q != '"' && q != '`' { return .None }
+    let slot: u64 = quote_slot(q)
+    if pos < fail_end[slot] { return .None }
+
+    let k: u64 = pos + 1u64
+    if b[k] == 0x01u8 { return .None }
+    let last_bt: u64 = 0u64 // end index (exclusive) of last backtrackable `\\q`
+
+    // First body unit (required because `+?` is non-empty)
+    if b[k] == '\\' && k + 1u64 < n && b[k + 1u64] == q {
+        last_bt = k + 2u64
+        k += 2u64
+    } else {
+        k += 1u64
+    }
+
+    while k < n {
+        let ch: u8 = b[k]
+        if ch == q {
+            return .Some(k + 1u64)
+        }
+        if ch == '\\' && k + 1u64 < n && b[k + 1u64] == q {
+            last_bt = k + 2u64
+            k += 2u64
+            continue
+        }
+        if ch == 0x01u8 {
+            break
+        }
+        k += 1u64
+    }
+    if last_bt > 0u64 {
+        return .Some(last_bt)
+    }
+    fail_end[slot] = k
+    .None
+}
+
+priv fn find_sub_raw(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nl: u64 = needle.len
+    if nl == 0u64 || start + nl > hay.len { return .None }
+    let limit: u64 = hay.len - nl
+    let first: u8 = needle[0]
+    let i: u64 = start
+    while i <= limit {
+        if hay[i] == first {
+            let ok: bool = true
+            for j in 1u64..nl {
+                if hay[i + j] != needle[j] { ok = false; break }
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Core `@repomix/strip-comments` 2.6.0 parser+compiler with `preserveNewlines: true`,
+/// `keepProtected: false`. Handles all language rules used by Repomix 1.19.0.
+priv fn strip_comments_core(b: [u8], lang: CommentLang, strip_line: bool, strip_block: bool) -> Vec<u8> {
+    let n: u64 = b.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let is_c_like: bool = lang is .Js || lang is .Go || lang is .Swift || lang is .Css || lang is .CssPreproc || lang is .Php
+    let is_html: bool = lang is .Html
+    let is_python: bool = lang is .Python
+    let is_ruby: bool = lang is .Ruby
+    let is_sql: bool = lang is .Sql
+    let nested_block: bool = lang is .Swift
+    let block_requires_sol: bool = is_python
+    let has_block_rule: bool = is_c_like || is_html || is_python || is_ruby
+    let has_line_rule: bool = strip_line && (is_c_like || is_python || is_ruby || is_sql)
+
+    let pos: u64 = 0u64
+    let block_depth: u64 = 0u64
+    let py_open_q: u8 = 0u8 // '"' or '\'' when inside Python triple-quote block
+    let at_sol: bool = true
+    let prev_ends_word: bool = false
+    let fail_end: [u64; 3] = [0u64; 3]
+    let php_line_fail_end: u64 = 0u64
+
+    while pos < n {
+        // 1. SKIP_REGEX: advance over non-special bytes
+        let skip_start: u64 = pos
+        while pos < n && !is_special_byte(b, pos) {
+            pos += 1u64
+        }
+        if pos > skip_start {
+            let chunk: [u8] = b[skip_start..pos]
+            if block_depth == 0u64 {
+                out.push_bytes(chunk)
+            }
+            if !all_js_ws(chunk) {
+                at_sol = false
+            }
+            prev_ends_word = is_ascii_word(chunk[chunk.len - 1u64])
+            if pos >= n { break }
+        }
+
+        // 2. ESCAPED_CHAR_REGEX: /\\./y (`.` does not match JS line terminators)
+        if b[pos] == '\\' && pos + 1u64 < n && !is_js_line_term(b, pos + 1u64) {
+            let step: u64 = 1u64 + tf_decode_utf8_at(b, pos + 1u64).1
+            let esc_slice: [u8] = b[pos..(pos + step)]
+            if block_depth == 0u64 {
+                out.push_bytes(esc_slice)
+            }
+            at_sol = false
+            prev_ends_word = is_ascii_word(esc_slice[esc_slice.len - 1u64])
+            pos += step
+            continue
+        }
+
+        // 3. Python triple-quote detection
+        let at_triple: bool = is_python && pos + 2u64 < n
+            && (b[pos] == '"' || b[pos] == '\'')
+            && b[pos + 1u64] == b[pos] && b[pos + 2u64] == b[pos]
+
+        // 4. QUOTED_STRING_REGEX (only outside blocks, when prev does not end in \w, not Python triple)
+        if block_depth == 0u64 && !prev_ends_word && !at_triple {
+            if match_quoted_string_quirky(b, pos, mut fail_end) is .Some(qend) {
+                let qslice: [u8] = b[pos..qend]
+                out.push_bytes(qslice)
+                at_sol = false
+                prev_ends_word = is_ascii_word(qslice[qslice.len - 1u64])
+                pos = qend
+                continue
+            }
+        }
+
+        // 5. Python non-line-start triple-quoted string literals preserved as text
+        if at_triple && block_depth == 0u64 && block_requires_sol && !at_sol {
+            let delim: [u8; 3] = [b[pos], b[pos], b[pos]]
+            if find_sub_raw(b, delim, pos + 3u64) is .Some(close_pos) {
+                let lit_end: u64 = close_pos + 3u64
+                out.push_bytes(b[pos..lit_end])
+                at_sol = false
+                prev_ends_word = is_ascii_word(b[lit_end - 1u64])
+                pos = lit_end
+                continue
+            }
+        }
+
+        // 6. NEWLINE_REGEX: /\r*\n/y
+        let cr_scan: u64 = pos
+        while cr_scan < n && b[cr_scan] == '\r' { cr_scan += 1u64 }
+        if cr_scan < n && b[cr_scan] == '\n' {
+            let nl_end: u64 = cr_scan + 1u64
+            // Both outside and inside blocks (`preserveNewlines: true`), keep the `\n`.
+            // Outside blocks, preserve `\r*\n`; inside blocks, compile.js outputs only `\n`.
+            if block_depth == 0u64 {
+                out.push_bytes(b[pos..nl_end])
+            } else {
+                out.push('\n')
+            }
+            at_sol = true
+            prev_ends_word = false
+            pos = nl_end
+            continue
+        }
+
+        // 7. BLOCK_OPEN_REGEX
+        let can_open: bool = strip_block && has_block_rule && (!block_requires_sol || at_sol) && (nested_block || block_depth == 0u64)
+        if can_open {
+            if is_c_like && b[pos] == '/' && pos + 1u64 < n && b[pos + 1u64] == '*' {
+                let open_len: u64 = 2u64
+                if pos + 2u64 < n && b[pos + 2u64] == '*' && !(pos + 3u64 < n && b[pos + 3u64] == '/') {
+                    open_len = 3u64
+                }
+                if pos + open_len < n && b[pos + open_len] == '!' {
+                    open_len += 1u64
+                }
+                block_depth += 1u64
+                prev_ends_word = false
+                pos += open_len
+                continue
+            }
+            if is_html && b[pos] == '<' && pos + 4u64 <= n
+                && b[pos + 1u64] == '!' && b[pos + 2u64] == '-' && b[pos + 3u64] == '-'
+            {
+                // (?!-?>)
+                let after: u64 = pos + 4u64
+                let bad: bool = after < n && (b[after] == '>' || (b[after] == '-' && after + 1u64 < n && b[after + 1u64] == '>'))
+                if !bad {
+                    block_depth += 1u64
+                    prev_ends_word = false
+                    pos += 4u64
+                    continue
+                }
+            }
+            if is_python && at_triple {
+                py_open_q = b[pos]
+                block_depth += 1u64
+                prev_ends_word = false
+                pos += 3u64
+                continue
+            }
+            if is_ruby && b[pos] == '=' && pos + 6u64 <= n
+                && b[pos + 1u64] == 'b' && b[pos + 2u64] == 'e'
+                && b[pos + 3u64] == 'g' && b[pos + 4u64] == 'i' && b[pos + 5u64] == 'n'
+            {
+                block_depth += 1u64
+                prev_ends_word = true
+                pos += 6u64
+                continue
+            }
+        }
+
+        // 8. BLOCK_CLOSE_REGEX
+        if strip_block && has_block_rule && block_depth > 0u64 {
+            if is_c_like && b[pos] == '*' && pos + 1u64 < n && b[pos + 1u64] == '/' {
+                let close_len: u64 = 2u64
+                if pos + 2u64 < n && b[pos + 2u64] == '\n' {
+                    out.push('\n')
+                    close_len = 3u64
+                }
+                block_depth -= 1u64
+                prev_ends_word = false
+                pos += close_len
+                continue
+            }
+            if is_html && b[pos] == '-' && pos + 3u64 <= n
+                && b[pos + 1u64] == '-' && b[pos + 2u64] == '>'
+            {
+                // (?<!(?:<!-))-->
+                let preceded_by_open: bool = pos >= 3u64 && b[pos - 3u64] == '<' && b[pos - 2u64] == '!' && b[pos - 1u64] == '-'
+                if !preceded_by_open {
+                    block_depth -= 1u64
+                    prev_ends_word = false
+                    pos += 3u64
+                    continue
+                }
+            }
+            if is_python && at_triple && b[pos] == py_open_q {
+                block_depth -= 1u64
+                if block_depth == 0u64 { py_open_q = 0u8 }
+                prev_ends_word = false
+                pos += 3u64
+                continue
+            }
+            if is_ruby && b[pos] == '=' && pos + 4u64 <= n
+                && b[pos + 1u64] == 'e' && b[pos + 2u64] == 'n' && b[pos + 3u64] == 'd'
+            {
+                block_depth -= 1u64
+                prev_ends_word = true
+                pos += 4u64
+                continue
+            }
+        }
+
+        // 9. LINE_REGEX (only outside block comments)
+        if has_line_rule && block_depth == 0u64 {
+            if is_c_like && !(lang is .Php) && b[pos] == '/' && pos + 1u64 < n && b[pos + 1u64] == '/' {
+                let is_go_dir: bool = (lang is .Go) && pos + 5u64 <= n
+                    && b[pos + 2u64] == 'g' && b[pos + 3u64] == 'o' && b[pos + 4u64] == ':'
+                if !is_go_dir {
+                    pos += 2u64
+                    while pos < n && !is_js_line_term(b, pos) { pos += 1u64 }
+                    prev_ends_word = false
+                    continue
+                }
+            }
+            if (lang is .Php) && (b[pos] == '#' || (b[pos] == '/' && pos + 1u64 < n && b[pos + 1u64] == '/')) {
+                let start_len: u64 = if b[pos] == '#' { 1u64 } else { 2u64 }
+                let k: u64 = pos + start_len
+                if k >= php_line_fail_end {
+                    let matched_end: bool = false
+                    while k < n {
+                        if b[k] == '\n' {
+                            matched_end = true
+                            break
+                        }
+                        if b[k] == '?' && k + 1u64 < n && b[k + 1u64] == '>' {
+                            matched_end = true
+                            break
+                        }
+                        if is_js_line_term(b, k) {
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if matched_end {
+                        pos = k
+                        prev_ends_word = false
+                        continue
+                    }
+                    php_line_fail_end = k
+                }
+            }
+            if (is_python || is_ruby) && b[pos] == '#' {
+                pos += 1u64
+                while pos < n && !is_js_line_term(b, pos) { pos += 1u64 }
+                prev_ends_word = false
+                continue
+            }
+            if is_sql && b[pos] == '-' && pos + 1u64 < n && b[pos + 1u64] == '-' {
+                pos += 2u64
+                while pos < n && !is_js_line_term(b, pos) { pos += 1u64 }
+                prev_ends_word = false
+                continue
+            }
+        }
+
+        // 10. Single character fallback
+        let c: u8 = b[pos]
+        let step: u64 = if c < 0x80u8 { 1u64 } else { tf_decode_utf8_at(b, pos).1 }
+        if block_depth == 0u64 {
+            out.push_bytes(b[pos..(pos + step)])
+        }
+        let cp: u32 = if c < 0x80u8 { c.to_u32() } else { tf_decode_utf8_at(b, pos).0 }
+        if !tf_is_js_ws(cp) {
+            at_sol = false
+        }
+        prev_ends_word = is_ascii_word(b[pos + step - 1u64])
+        pos += step
+    }
+    move out
+}
+
+// ---------- CSS Preprocessor (SCSS / SASS / LESS) url(...) masking ----------
+
+/// Exact port of Repomix `stripCssPreprocessorComments`.
+priv fn strip_css_preprocessor_comments(b: [u8]) -> Vec<u8> {
+    let n: u64 = b.len
+    let marker: Vec<u8> = []
+    marker.push_str("__REPOMIX_URL_")
+    let base_m: [u8] = marker.view_of()
+    let bmlen: u64 = base_m.len
+    let found_marker: bool = false
+    let max_extra: u64 = 0u64
+    if n >= bmlen {
+        let mi: u64 = 0u64
+        let mlim: u64 = n - bmlen
+        while mi <= mlim {
+            if b[mi] == '_' && b[mi + 1u64] == '_' && b[mi + 2u64] == 'R' {
+                let m_ok: bool = true
+                for j in 3u64..bmlen {
+                    if b[mi + j] != base_m[j] { m_ok = false; break }
+                }
+                if m_ok {
+                    found_marker = true
+                    let ru: u64 = mi + bmlen
+                    while ru < n && b[ru] == '_' { ru += 1u64 }
+                    let extra: u64 = ru - (mi + bmlen)
+                    if extra > max_extra { max_extra = extra }
+                    mi = if extra >= 1u64 { ru - 2u64 } else { mi + bmlen }
+                    continue
+                }
+            }
+            mi += 1u64
+        }
+    }
+    if found_marker {
+        for _ in 0u64..(max_extra + 1u64) {
+            marker.push('_')
+        }
+    }
+    let mv: [u8] = marker.view_of()
+
+    // Mask unquoted url(...) outside /*...*/ and "..."/'...'
+    let urls: Vec<Vec<u8>> = []
+    let masked: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    let any_url: bool = false
+    let scss_quote_fail: [u64; 2] = [0u64; 2]
+    let url_fail_end: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        // /* ... (?:*/|$)
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            let s: u64 = i
+            i += 2u64
+            while i < n {
+                if b[i] == '*' && i + 1u64 < n && b[i + 1u64] == '/' {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            masked.push_bytes(b[s..i])
+            continue
+        }
+        // "(?:[^"\\\n]|\\.)*" or '(?:[^'\\\n]|\\.)*'
+        if c == '"' || c == '\'' {
+            let q: u8 = c
+            let qslot: u64 = if q == '\'' { 0u64 } else { 1u64 }
+            if i >= scss_quote_fail[qslot] {
+                let k: u64 = i + 1u64
+                let closed: bool = false
+                while k < n {
+                    let ch: u8 = b[k]
+                    if ch == q {
+                        k += 1u64
+                        closed = true
+                        break
+                    }
+                    if ch == '\\' {
+                        if k + 1u64 < n && !is_js_line_term(b, k + 1u64) {
+                            k += 1u64 + tf_decode_utf8_at(b, k + 1u64).1
+                            continue
+                        }
+                        break
+                    }
+                    if ch == '\n' {
+                        break
+                    }
+                    k += 1u64
+                }
+                if closed {
+                    masked.push_bytes(b[i..k])
+                    i = k
+                    continue
+                }
+                scss_quote_fail[qslot] = k
+            }
+        }
+        // url(\s*(?!['"\s])[^)\n]*)
+        if (c == 'u' || c == 'U') && i + 4u64 <= n
+            && tf_ascii_lower(b[i + 1u64]) == 'r'
+            && tf_ascii_lower(b[i + 2u64]) == 'l'
+            && b[i + 3u64] == '('
+        {
+            let j: u64 = i + 4u64
+            while j < n {
+                let (cp, step) = tf_decode_utf8_at(b, j)
+                if tf_is_js_ws(cp) { j += step } else { break }
+            }
+            if j < n && b[j] != '\'' && b[j] != '"' && j >= url_fail_end {
+                let k: u64 = j
+                while k < n && b[k] != ')' && b[k] != '\n' { k += 1u64 }
+                if k < n && b[k] == ')' {
+                    let end: u64 = k + 1u64
+                    let u: Vec<u8> = Vec.with_capacity<u8>(end - i)
+                    u.push_bytes(b[i..end])
+                    let idx: u64 = urls.len()
+                    urls.push(move u)
+                    masked.push_bytes(mv)
+                    masked.push_str("${idx}__")
+                    any_url = true
+                    i = end
+                    continue
+                }
+                url_fail_end = k
+            }
+        }
+        masked.push(c)
+        i += 1u64
+    }
+
+    let stripped: Vec<u8> = strip_comments_core(masked.view_of(), .CssPreproc, true, true)
+    if !any_url {
+        return move stripped
+    }
+
+    // Restore placeholders `${marker}(\d+)__`
+    let sv: [u8] = stripped.view_of()
+    let sn: u64 = sv.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(sn)
+    let p: u64 = 0u64
+    while p < sn {
+        if sv[p] == '_' && p + mv.len < sn {
+            let m_ok: bool = true
+            for k in 0u64..mv.len {
+                if sv[p + k] != mv[k] { m_ok = false; break }
+            }
+            if m_ok {
+                let d0: u64 = p + mv.len
+                let d1: u64 = d0
+                let num: u64 = 0u64
+                while d1 < sn && sv[d1] >= '0' && sv[d1] <= '9' {
+                    if num < 1_000_000_000u64 {
+                        num = num * 10u64 + (sv[d1] - '0').to_u64()
+                    }
+                    d1 += 1u64
+                }
+                if d1 > d0 && d1 + 2u64 <= sn && sv[d1] == '_' && sv[d1 + 1u64] == '_' {
+                    if num < urls.len() {
+                        out.push_bytes(urls[num].view_of())
+                    } else {
+                        out.push_bytes(sv[p..(d1 + 2u64)])
+                    }
+                    p = d1 + 2u64
+                    continue
+                }
+            }
+        }
+        out.push(sv[p])
+        p += 1u64
+    }
+    move out
+}
+
+// ---------- SFC Manipulator (.vue / .svelte) ----------
+
+/// Matches `\blang\s*=\s*["']?([\w-]+)` (case-insensitive) and returns true for scss/sass/less.
+priv fn sfc_style_is_preproc(attrs: [u8]) -> bool {
+    let n: u64 = attrs.len
+    let i: u64 = 0u64
+    while i + 5u64 <= n {
+        let prev_word: bool = i > 0u64 && is_ascii_word(attrs[i - 1u64])
+        if !prev_word
+            && tf_ascii_lower(attrs[i]) == 'l'
+            && tf_ascii_lower(attrs[i + 1u64]) == 'a'
+            && tf_ascii_lower(attrs[i + 2u64]) == 'n'
+            && tf_ascii_lower(attrs[i + 3u64]) == 'g'
+        {
+            let k: u64 = i + 4u64
+            while k < n {
+                let (cp, step) = tf_decode_utf8_at(attrs, k)
+                if tf_is_js_ws(cp) { k += step } else { break }
+            }
+            if k < n && attrs[k] == '=' {
+                k += 1u64
+                while k < n {
+                    let (cp, step) = tf_decode_utf8_at(attrs, k)
+                    if tf_is_js_ws(cp) { k += step } else { break }
+                }
+                if k < n && (attrs[k] == '"' || attrs[k] == '\'') { k += 1u64 }
+                let vs: u64 = k
+                while k < n && (is_ascii_word(attrs[k]) || attrs[k] == '-') { k += 1u64 }
+                let vl: u64 = k - vs
+                if vl == 4u64 {
+                    let a0: u8 = tf_ascii_lower(attrs[vs])
+                    let a1: u8 = tf_ascii_lower(attrs[vs + 1u64])
+                    let a2: u8 = tf_ascii_lower(attrs[vs + 2u64])
+                    let a3: u8 = tf_ascii_lower(attrs[vs + 3u64])
+                    if (a0 == 's' && a1 == 'c' && a2 == 's' && a3 == 's')
+                        || (a0 == 's' && a1 == 'a' && a2 == 's' && a3 == 's')
+                        || (a0 == 'l' && a1 == 'e' && a2 == 's' && a3 == 's')
+                    {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Matches `</script\s*>` or `</style\s*>` (case-insensitive) at `pos`.
+priv fn sfc_match_close_tag(b: [u8], pos: u64, is_script: bool) -> Option<u64> {
+    let n: u64 = b.len
+    let tlen: u64 = if is_script { 6u64 } else { 5u64 }
+    if pos + 2u64 + tlen >= n { return .None }
+    if b[pos] != '<' || b[pos + 1u64] != '/' { return .None }
+    let ok: bool = if is_script {
+        tf_ascii_lower(b[pos + 2u64]) == 's'
+            && tf_ascii_lower(b[pos + 3u64]) == 'c'
+            && tf_ascii_lower(b[pos + 4u64]) == 'r'
+            && tf_ascii_lower(b[pos + 5u64]) == 'i'
+            && tf_ascii_lower(b[pos + 6u64]) == 'p'
+            && tf_ascii_lower(b[pos + 7u64]) == 't'
+    } else {
+        tf_ascii_lower(b[pos + 2u64]) == 's'
+            && tf_ascii_lower(b[pos + 3u64]) == 't'
+            && tf_ascii_lower(b[pos + 4u64]) == 'y'
+            && tf_ascii_lower(b[pos + 5u64]) == 'l'
+            && tf_ascii_lower(b[pos + 6u64]) == 'e'
+    }
+    if !ok { return .None }
+    let k: u64 = pos + 2u64 + tlen
+    while k < n {
+        let (cp, step) = tf_decode_utf8_at(b, k)
+        if tf_is_js_ws(cp) { k += step } else { break }
+    }
+    if k < n && b[k] == '>' { .Some(k + 1u64) } else { .None }
+}
+
+priv fn bitset_get(bits: [u64], idx: u64) -> bool {
+    let w: u64 = idx >> 6u64
+    w < bits.len && (bits[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+priv fn bitset_set(mut bits: Vec<u64>, idx: u64) {
+    let w: u64 = idx >> 6u64
+    bits[w] = bits[w] | (1u64 << (idx & 63u64))
+}
+
+priv fn mark_sfc_attr_fail(b: [u8], start: u64, stop_k: u64, n: u64, mut bits: Vec<u64>) {
+    if bits.len() == 0u64 {
+        let words: u64 = (n + 63u64) >> 6u64
+        for _ in 0u64..words { bits.push(0u64) }
+    }
+    let k: u64 = start
+    while k < n && k <= stop_k {
+        bitset_set(mut bits, k)
+        if k == stop_k { break }
+        if b[k] == '"' || b[k] == '\'' {
+            let q: u8 = b[k]
+            k += 1u64
+            while k < n && b[k] != q { k += 1u64 }
+            if k >= n { break }
+            k += 1u64
+        } else {
+            k += 1u64
+        }
+    }
+}
+
+/// Exact port of Repomix `SfcManipulator` for `.vue` and `.svelte`.
+priv fn strip_sfc_comments(b: [u8]) -> Vec<u8> {
+    let n: u64 = b.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let markup_start: u64 = 0u64
+    let i: u64 = 0u64
+    let no_html_comment_close: bool = false
+    let no_close_script_from: u64 = n + 1u64
+    let no_close_style_from: u64 = n + 1u64
+    let script_attr_fail: Vec<u64> = []
+    let style_attr_fail: Vec<u64> = []
+    while i < n {
+        // Skip HTML comments <!--[\s\S]*?--> so tags inside comments aren't treated as sections
+        if b[i] == '<' && i + 4u64 <= n && b[i + 1u64] == '!' && b[i + 2u64] == '-' && b[i + 3u64] == '-' {
+            if !no_html_comment_close {
+                let close_m: [u8; 3] = ['-', '-', '>']
+                if find_sub_raw(b, close_m, i + 4u64) is .Some(end_c) {
+                    i = end_c + 3u64
+                    continue
+                }
+                no_html_comment_close = true
+            }
+            // Unclosed HTML comment: regex branch fails, continue scanning past opener
+            i += 4u64
+            continue
+        }
+        // <(script|style)(?=[\s/>])
+        if b[i] == '<' && i + 6u64 <= n {
+            let is_script: bool = i + 7u64 <= n
+                && tf_ascii_lower(b[i + 1u64]) == 's'
+                && tf_ascii_lower(b[i + 2u64]) == 'c'
+                && tf_ascii_lower(b[i + 3u64]) == 'r'
+                && tf_ascii_lower(b[i + 4u64]) == 'i'
+                && tf_ascii_lower(b[i + 5u64]) == 'p'
+                && tf_ascii_lower(b[i + 6u64]) == 't'
+            let is_style: bool = !is_script
+                && tf_ascii_lower(b[i + 1u64]) == 's'
+                && tf_ascii_lower(b[i + 2u64]) == 't'
+                && tf_ascii_lower(b[i + 3u64]) == 'y'
+                && tf_ascii_lower(b[i + 4u64]) == 'l'
+                && tf_ascii_lower(b[i + 5u64]) == 'e'
+            if is_script || is_style {
+                let after_name: u64 = i + (if is_script { 7u64 } else { 6u64 })
+                let valid_delim: bool = after_name < n && (b[after_name] == '/' || b[after_name] == '>' || tf_is_js_ws(tf_decode_utf8_at(b, after_name).0))
+                if valid_delim {
+                    // Parse attributes: (?:[^>"']|"[^"]*"|'[^']*')*
+                    let a_start: u64 = after_name
+                    let k: u64 = after_name
+                    let attr_ok: bool = true
+                    let hit_fail: bool = false
+                    while k < n && b[k] != '>' {
+                        let already_failed: bool = if is_script {
+                            bitset_get(script_attr_fail.view_of(), k)
+                        } else {
+                            bitset_get(style_attr_fail.view_of(), k)
+                        }
+                        if already_failed {
+                            hit_fail = true
+                            attr_ok = false
+                            break
+                        }
+                        if b[k] == '"' || b[k] == '\'' {
+                            let q: u8 = b[k]
+                            k += 1u64
+                            while k < n && b[k] != q { k += 1u64 }
+                            if k >= n { attr_ok = false; break }
+                            k += 1u64
+                        } else {
+                            k += 1u64
+                        }
+                    }
+                    if attr_ok && k < n && b[k] == '>' {
+                        let self_closing: bool = k > a_start && b[k - 1u64] == '/'
+                        if !self_closing {
+                            let body_start: u64 = k + 1u64
+                            let found_close: bool = false
+                            let close_start: u64 = 0u64
+                            let close_end: u64 = 0u64
+                            let skip_close_scan: bool = if is_script {
+                                body_start >= no_close_script_from
+                            } else {
+                                body_start >= no_close_style_from
+                            }
+                            if !skip_close_scan {
+                                let c: u64 = body_start
+                                while c < n {
+                                    if b[c] == '<' {
+                                        if sfc_match_close_tag(b, c, is_script) is .Some(ce) {
+                                            found_close = true
+                                            close_start = c
+                                            close_end = ce
+                                            break
+                                        }
+                                    }
+                                    c += 1u64
+                                }
+                                if !found_close {
+                                    if is_script {
+                                        if body_start < no_close_script_from { no_close_script_from = body_start }
+                                    } else {
+                                        if body_start < no_close_style_from { no_close_style_from = body_start }
+                                    }
+                                }
+                            }
+                            if found_close {
+                                let mk: Vec<u8> = strip_comments_core(b[markup_start..i], .Html, true, true)
+                                out.push_bytes(mk.view_of())
+                                out.push_bytes(b[i..body_start])
+                                let body: [u8] = b[body_start..close_start]
+                                let sec: Vec<u8> = if is_script {
+                                    strip_comments_core(body, .Js, true, true)
+                                } else if sfc_style_is_preproc(b[a_start..k]) {
+                                    strip_css_preprocessor_comments(body)
+                                } else {
+                                    strip_comments_core(body, .Css, false, true)
+                                }
+                                out.push_bytes(sec.view_of())
+                                out.push_bytes(b[close_start..close_end])
+                                markup_start = close_end
+                                i = close_end
+                                continue
+                            }
+                            if k > after_name {
+                                if is_script {
+                                    mark_sfc_attr_fail(b, after_name, k, n, mut script_attr_fail)
+                                } else {
+                                    mark_sfc_attr_fail(b, after_name, k, n, mut style_attr_fail)
+                                }
+                            }
+                        } else if k > after_name {
+                            mark_sfc_attr_fail(b, after_name, k, n, mut script_attr_fail)
+                            mark_sfc_attr_fail(b, after_name, k, n, mut style_attr_fail)
+                        }
+                    } else if k > after_name {
+                        if hit_fail {
+                            if is_script {
+                                mark_sfc_attr_fail(b, after_name, k, n, mut script_attr_fail)
+                            } else {
+                                mark_sfc_attr_fail(b, after_name, k, n, mut style_attr_fail)
+                            }
+                        } else {
+                            mark_sfc_attr_fail(b, after_name, k, n, mut script_attr_fail)
+                            mark_sfc_attr_fail(b, after_name, k, n, mut style_attr_fail)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let tail: Vec<u8> = strip_comments_core(b[markup_start..n], .Html, true, true)
+    out.push_bytes(tail.view_of())
+    move out
+}
+
+// ---------- HashCommentManipulator (.sh, .yaml, .yml) ----------
+
+/// Exact port of Repomix `HashCommentManipulator` for shell and YAML.
+priv fn strip_hash_comments(b: [u8], is_shell: bool) -> Vec<u8> {
+    let n: u64 = b.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let in_single: bool = false
+    let in_double: bool = false
+    let has_heredoc: bool = false
+    let heredoc_delim: str = ""
+    let heredoc_strip_tabs: bool = false
+    let has_yaml_block: bool = false
+    let yaml_block_indent: u64 = 0u64
+
+    let line_start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= n {
+        if pos == n || b[pos] == '\n' {
+            let line: [u8] = b[line_start..pos]
+            let pushed_line: bool = false
+            if has_heredoc {
+                out.push_bytes(line)
+                pushed_line = true
+                let cmp_start: u64 = 0u64
+                if heredoc_strip_tabs {
+                    while cmp_start < line.len && line[cmp_start] == '\t' { cmp_start += 1u64 }
+                }
+                let cmp_bytes: [u8] = line[cmp_start..line.len]
+                let db: [u8] = heredoc_delim
+                if cmp_bytes.len == db.len {
+                    let eq: bool = true
+                    for k in 0u64..db.len { if cmp_bytes[k] != db[k] { eq = false; break } }
+                    if eq { has_heredoc = false }
+                }
+            } else if has_yaml_block {
+                let indent: u64 = 0u64
+                while indent < line.len && (line[indent] == ' ' || line[indent] == '\t') { indent += 1u64 }
+                if !all_js_ws(line) && indent <= yaml_block_indent {
+                    has_yaml_block = false
+                } else {
+                    out.push_bytes(line)
+                    pushed_line = true
+                }
+            }
+            if !pushed_line {
+                let proc_start: u64 = out.len()
+                let k: u64 = 0u64
+                while k < line.len {
+                    let ch: u8 = line[k]
+                    if in_single {
+                        out.push(ch)
+                        if ch == '\'' { in_single = false }
+                        k += 1u64
+                        continue
+                    }
+                    if in_double {
+                        if ch == '\\' && k + 1u64 < line.len {
+                            out.push('\\'); out.push(line[k + 1u64]); k += 2u64
+                        } else {
+                            out.push(ch)
+                            if ch == '"' { in_double = false }
+                            k += 1u64
+                        }
+                        continue
+                    }
+                    if ch == '\\' && k + 1u64 < line.len {
+                        out.push('\\'); out.push(line[k + 1u64]); k += 2u64
+                        continue
+                    }
+                    if ch == '\'' || ch == '"' {
+                        let opens: bool = is_shell || k == 0u64 || {
+                            let prev: u8 = line[k - 1u64]
+                            prev == ' ' || prev == '\t' || prev == ':' || prev == '-' || prev == ',' || prev == '[' || prev == '{'
+                        }
+                        if opens {
+                            if ch == '\'' { in_single = true } else { in_double = true }
+                        }
+                        out.push(ch)
+                        k += 1u64
+                        continue
+                    }
+                    if ch == '#' && (k == 0u64 || line[k - 1u64] == ' ' || line[k - 1u64] == '\t') {
+                        break
+                    }
+                    out.push(ch)
+                    k += 1u64
+                }
+                if is_shell && !in_single && !in_double {
+                    let m: u64 = 0u64
+                    while m + 2u64 < line.len {
+                        if line[m] == '<' && line[m + 1u64] == '<'
+                            && (m == 0u64 || line[m - 1u64] != '<')
+                            && (m + 2u64 >= line.len || line[m + 2u64] != '<')
+                        {
+                            let q: u64 = m + 2u64
+                            let stabs: bool = false
+                            if q < line.len && line[q] == '-' { stabs = true; q += 1u64 }
+                            while q < line.len {
+                                let (cp, step) = tf_decode_utf8_at(line, q)
+                                if tf_is_js_ws(cp) { q += step } else { break }
+                            }
+                            let qch: u8 = 0u8
+                            if q < line.len && (line[q] == '\'' || line[q] == '"') { qch = line[q]; q += 1u64 }
+                            let d0: u64 = q
+                            if q < line.len && ((line[q] >= 'A' && line[q] <= 'Z') || (line[q] >= 'a' && line[q] <= 'z') || line[q] == '_') {
+                                q += 1u64
+                                while q < line.len && is_ascii_word(line[q]) { q += 1u64 }
+                                let d1: u64 = q
+                                if qch == 0u8 || (q < line.len && line[q] == qch) {
+                                    let dbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d1 - d0)
+                                    dbuf.push_bytes(line[d0..d1])
+                                    heredoc_delim = dbuf.to_str() catch { std.Malformed { .. } => "" }
+                                    heredoc_strip_tabs = stabs
+                                    has_heredoc = !heredoc_delim.is_empty()
+                                    break
+                                }
+                            }
+                        }
+                        m += 1u64
+                    }
+                } else if !is_shell && !in_single && !in_double {
+                    // YAML_BLOCK_SCALAR_START = /[:-]\s+[|>][+-]?\d*\s*(#.*)?$/
+                    let pv: [u8] = out.view_of()[proc_start..out.len()]
+                    let matched_block: bool = false
+                    let m: u64 = 0u64
+                    while m < pv.len {
+                        if pv[m] == ':' || pv[m] == '-' {
+                            let q: u64 = m + 1u64
+                            let ws_cnt: u64 = 0u64
+                            while q < pv.len {
+                                let (cp, step) = tf_decode_utf8_at(pv, q)
+                                if tf_is_js_ws(cp) { q += step; ws_cnt += 1u64 } else { break }
+                            }
+                            if ws_cnt > 0u64 && q < pv.len && (pv[q] == '|' || pv[q] == '>') {
+                                q += 1u64
+                                if q < pv.len && (pv[q] == '+' || pv[q] == '-') { q += 1u64 }
+                                while q < pv.len && pv[q] >= '0' && pv[q] <= '9' { q += 1u64 }
+                                while q < pv.len {
+                                    let (cp, step) = tf_decode_utf8_at(pv, q)
+                                    if tf_is_js_ws(cp) { q += step } else { break }
+                                }
+                                if q == pv.len || pv[q] == '#' {
+                                    matched_block = true
+                                    break
+                                }
+                            }
+                        }
+                        m += 1u64
+                    }
+                    if matched_block {
+                        let ind: u64 = 0u64
+                        while ind < line.len && (line[ind] == ' ' || line[ind] == '\t') { ind += 1u64 }
+                        has_yaml_block = true
+                        yaml_block_indent = ind
+                    }
+                }
+            }
+            if pos < n {
+                out.push('\n')
+            }
+            line_start = pos + 1u64
+        }
+        pos += 1u64
+    }
+    move out
+}
+
+/// Removes comments from supported languages matching Repomix 1.19.0's `getFileManipulator().removeComments()`.
+pub fn remove_comments_for_path(file_path: str, content: [u8]) -> Vec<u8> {
+    let lang: CommentLang = comment_lang_for(file_path)
+    let stripped: Vec<u8> = match lang {
+        .None => {
+            let copy: Vec<u8> = Vec.with_capacity<u8>(content.len)
+            copy.push_bytes(content)
+            return move copy
+        }
+        .Js | .Go | .Swift | .Php | .Html | .Python | .Ruby | .Sql => strip_comments_core(content, lang, true, true)
+        .Css => strip_comments_core(content, .Css, false, true)
+        .CssPreproc => strip_css_preprocessor_comments(content)
+        .Shell => strip_hash_comments(content, true)
+        .Yaml => strip_hash_comments(content, false)
+        .Sfc => strip_sfc_comments(content)
+    }
+    rtrim_lines(stripped.view_of())
+}
+
+// ---------- Truncate Base64 (exact port of truncateBase64.js) ----------
+
+priv fn is_b64_no_pad_ch(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+}
+
+priv fn is_b64_ch(c: u8) -> bool { is_b64_no_pad_ch(c) || c == '=' }
+
+priv fn is_mime_ch(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '+'
+}
+
+priv fn is_likely_base64_run(s: [u8]) -> bool {
+    let seen: [bool; 128] = [false; 128]
+    let diversity: u64 = 0u64
+    let has_num: bool = false
+    let has_up: bool = false
+    let has_lo: bool = false
+    let has_sp: bool = false
+    let seen_eq: bool = false
+    let non_eq: u64 = 0u64
+    for i in 0u64..s.len {
+        let c: u8 = s[i]
+        if c >= 128u8 { return false }
+        if c == '=' {
+            seen_eq = true
+        } else if !seen_eq && is_b64_no_pad_ch(c) {
+            non_eq += 1u64
+        } else {
+            return false
+        }
+        if !seen[c.to_u64()] {
+            seen[c.to_u64()] = true
+            diversity += 1u64
+        }
+        if c >= '0' && c <= '9' { has_num = true }
+        else if c >= 'A' && c <= 'Z' { has_up = true }
+        else if c >= 'a' && c <= 'z' { has_lo = true }
+        else if c == '+' || c == '/' { has_sp = true }
+    }
+    if non_eq == 0u64 || diversity < 10u64 || !has_num { return false }
+    let types: u64 = (if has_num { 1u64 } else { 0u64 })
+        + (if has_up { 1u64 } else { 0u64 })
+        + (if has_lo { 1u64 } else { 0u64 })
+        + (if has_sp { 1u64 } else { 0u64 })
+    types >= 3u64
+}
+
+pub fn truncate_base64_content(content: [u8]) -> Vec<u8> {
+    let n: u64 = content.len
+    // Pass 1: data:<mime><params>;base64,<>=40 b64 chars>
+    let pass1: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if content[i] == 'd' && i + 13u64 < n
+            && content[i + 1u64] == 'a' && content[i + 2u64] == 't' && content[i + 3u64] == 'a' && content[i + 4u64] == ':'
+        {
+            let p: u64 = i + 5u64
+            let m0: u64 = p
+            while p < n && is_mime_ch(content[p]) { p += 1u64 }
+            if p > m0 {
+                while p < n && content[p] == ';' {
+                    if p + 8u64 <= n
+                        && content[p + 1u64] == 'b' && content[p + 2u64] == 'a' && content[p + 3u64] == 's'
+                        && content[p + 4u64] == 'e' && content[p + 5u64] == '6' && content[p + 6u64] == '4'
+                        && content[p + 7u64] == ','
+                    {
+                        break
+                    }
+                    let q: u64 = p + 1u64
+                    while q < n && ((content[q] >= 'A' && content[q] <= 'Z') || (content[q] >= 'a' && content[q] <= 'z') || (content[q] >= '0' && content[q] <= '9') || content[q] == '-' || content[q] == '=') {
+                        q += 1u64
+                    }
+                    if q == p + 1u64 { break }
+                    p = q
+                }
+                if p + 8u64 <= n
+                    && content[p] == ';' && content[p + 1u64] == 'b' && content[p + 2u64] == 'a'
+                    && content[p + 3u64] == 's' && content[p + 4u64] == 'e' && content[p + 5u64] == '6'
+                    && content[p + 6u64] == '4' && content[p + 7u64] == ','
+                {
+                    let b0: u64 = p + 8u64
+                    let b1: u64 = b0
+                    while b1 < n && is_b64_ch(content[b1]) { b1 += 1u64 }
+                    if b1 - b0 >= 40u64 {
+                        pass1.push_bytes(content[i..(b0 + 32u64)])
+                        pass1.push_str("...")
+                        i = b1
+                        continue
+                    }
+                }
+            }
+        }
+        pass1.push(content[i])
+        i += 1u64
+    }
+
+    // Pass 2: standalone base64 runs >= 256 chars + optional 0..=2 `=`
+    let pv: [u8] = pass1.view_of()
+    let pn: u64 = pv.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(pn)
+    let j: u64 = 0u64
+    while j < pn {
+        if is_b64_no_pad_ch(pv[j]) {
+            let s0: u64 = j
+            while j < pn && is_b64_no_pad_ch(pv[j]) { j += 1u64 }
+            let core_len: u64 = j - s0
+            if core_len >= 256u64 {
+                let eqs: u64 = 0u64
+                while j < pn && pv[j] == '=' && eqs < 2u64 { j += 1u64; eqs += 1u64 }
+                let run: [u8] = pv[s0..j]
+                if is_likely_base64_run(run) {
+                    out.push_bytes(pv[s0..(s0 + 32u64)])
+                    out.push_str("...")
+                } else {
+                    out.push_bytes(run)
+                }
+            } else {
+                out.push_bytes(pv[s0..j])
+            }
+        } else {
+            out.push(pv[j])
+            j += 1u64
+        }
+    }
+    move out
+}
+
+/// Removes empty/whitespace-only lines (matching Repomix `BaseManipulator.removeEmptyLines`).
+pub fn remove_empty_lines_bytes(content: [u8]) -> Vec<u8> {
+    let n: u64 = content.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let line_start: u64 = 0u64
+    let first_kept: bool = true
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || content[i] == '\n' {
+            let line: [u8] = content[line_start..i]
+            if !all_js_ws(line) {
+                if !first_kept {
+                    out.push('\n')
+                }
+                out.push_bytes(line)
+                first_kept = false
+            }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    move out
+}
+
+/// Prefixes each `\n`-delimited line with right-aligned 1-based line numbers: `${num}: ${line}`.
+pub fn add_line_numbers_bytes(content: [u8]) -> Vec<u8> {
+    let n: u64 = content.len
+    let total_lines: u64 = 1u64
+    for i in 0u64..n {
+        if content[i] == '\n' { total_lines += 1u64 }
+    }
+    let width: u64 = "$total_lines".len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n + total_lines * (width + 2u64))
+    let line_num: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || content[i] == '\n' {
+            let num_str: str = "$line_num"
+            let pad: u64 = if width > num_str.len() { width - num_str.len() } else { 0u64 }
+            for _ in 0u64..pad { out.push(' ') }
+            out.push_str(num_str)
+            out.push_str(": ")
+            out.push_bytes(content[line_start..i])
+            if i < n {
+                out.push('\n')
+            }
+            line_num += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    move out
+}

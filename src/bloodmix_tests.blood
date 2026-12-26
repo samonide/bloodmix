@@ -1,0 +1,1721 @@
+/// Fixture tests for `bloodmix` stage 1: ignore rules, ordering, binary detection,
+/// non-UTF-8 handling, BOM/trim/UTF-16 counting, XML formatting, and `o200k_base` token counts.
+namespace bloodmix
+
+test "default ignore list matches root-anchored vs anywhere patterns" {
+    let ig: RepomixIgnore = RepomixIgnore.new("out.xml", false)
+    // Root-anchored dirs ignored at root, kept in subdirs
+    assert ig.is_ignored("build", "build", true, true)
+    assert !ig.is_ignored("src/build", "build", false, true)
+    assert ig.is_ignored("dist", "dist", true, true)
+    assert !ig.is_ignored("pkg/dist", "dist", false, true)
+    assert ig.is_ignored("vendor", "vendor", true, true)
+    assert !ig.is_ignored("src/vendor", "vendor", false, true)
+    assert ig.is_ignored(".git", ".git", true, true)
+    assert ig.is_ignored(".env", ".env", true, true)
+    assert ig.is_ignored(".env", ".env", true, false)
+    assert !ig.is_ignored("fixtures/.env", ".env", false, false)
+    // Two-segment root-anchored dirs
+    assert ig.is_ignored("build/Release", "Release", false, true)
+    assert ig.is_ignored(".vuepress/dist", "dist", false, true)
+    // Anywhere dirs
+    assert ig.is_ignored("node_modules", "node_modules", true, true)
+    assert ig.is_ignored("apps/web/node_modules", "node_modules", false, true)
+    assert ig.is_ignored("crates/foo/target", "target", false, true)
+    // Anywhere globs and exacts
+    assert ig.is_ignored("a/b/debug.log", "debug.log", false, false)
+    assert ig.is_ignored("a/b/foo.pyc", "foo.pyc", false, false)
+    assert ig.is_ignored("a/b/foo.pyo", "foo.pyo", false, false)
+    assert ig.is_ignored("a/b/foo.pyd", "foo.pyd", false, false)
+    assert !ig.is_ignored("a/b/foo.pyz", "foo.pyz", false, false)
+    assert ig.is_ignored("a/b/repomix-output.xml", "repomix-output.xml", false, false)
+    assert ig.is_ignored("pnpm-lock.yaml", "pnpm-lock.yaml", true, false)
+    assert ig.is_ignored("out.xml", "out.xml", true, false)
+}
+
+test "git info exclude skips negated and converts bare names" {
+    let ig: RepomixIgnore = RepomixIgnore.new("", false)
+    ig.add_git_exclude_line("# comment")
+    ig.add_git_exclude_line("!keep.txt")
+    ig.add_git_exclude_line("/rootonly.txt")
+    ig.add_git_exclude_line("anywhere.tmp")
+    ig.add_git_exclude_line("sub/dir/*.gen")
+    assert ig.is_ignored("rootonly.txt", "rootonly.txt", true, false)
+    assert !ig.is_ignored("a/rootonly.txt", "rootonly.txt", false, false)
+    assert ig.is_ignored("anywhere.tmp", "anywhere.tmp", true, false)
+    assert ig.is_ignored("x/y/anywhere.tmp", "anywhere.tmp", false, false)
+    assert ig.is_ignored("sub/dir/a.gen", "a.gen", false, false)
+    assert !ig.is_ignored("keep.txt", "keep.txt", true, false)
+}
+
+test "discover_files respects .gitignore, .ignore, .repomixignore, and negation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-disc")?
+        let root: str = tmp.path()
+        let res: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "node_modules/pkg"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/build"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "build"))?
+
+            std.sys.write_text(std.path.join(root, ".gitignore"), "*.gen\n!keep.gen\n")?
+            std.sys.write_text(std.path.join(root, ".ignore"), "ignored_by_dot.txt\n")?
+            std.sys.write_text(std.path.join(root, ".repomixignore"), "ignored_by_repomix.txt\n")?
+            std.sys.write_text(std.path.join(root, "main.txt"), "hello")?
+            std.sys.write_text(std.path.join(root, "drop.gen"), "nope")?
+            std.sys.write_text(std.path.join(root, "keep.gen"), "yes")?
+            std.sys.write_text(std.path.join(root, "ignored_by_dot.txt"), "no")?
+            std.sys.write_text(std.path.join(root, "ignored_by_repomix.txt"), "no")?
+            std.sys.write_text(std.path.join(root, "node_modules/pkg/index.js"), "no")?
+            std.sys.write_text(std.path.join(root, "build/out.js"), "no")?
+            std.sys.write_text(std.path.join(root, "src/build/keep.js"), "yes")?
+            std.sys.write_text(std.path.join(root, "src/app.js"), "yes")?
+            std.sys.write_text(std.path.join(root, "out.xml"), "self")?
+
+            let files: Vec<str> = discover_files(root, "out.xml")?
+            sort_repomix_paths(mut files)
+
+            assert files.contains("src/build/keep.js")
+            assert files.contains("src/app.js")
+            assert files.contains("main.txt")
+            assert files.contains("keep.gen")
+            assert !files.contains("drop.gen")
+            assert !files.contains("ignored_by_dot.txt")
+            assert !files.contains("ignored_by_repomix.txt")
+            assert !files.contains("node_modules/pkg/index.js")
+            assert !files.contains("build/out.js")
+            assert !files.contains("out.xml")
+            ()
+        }
+        tmp.close()?
+        assert res is .Some(())
+    }
+}
+
+test "repomix path sorting matches directory-first ICU en_US localeCompare" {
+    let paths: Vec<str> = [
+        "README.md",
+        "readme.md",
+        "b/file.txt",
+        "a_b.txt",
+        "a-b.txt",
+        "a.b.txt",
+        "A/x.txt",
+        "a/y.txt",
+        ".gitignore",
+        "AGENTS.md",
+        "blood-lint.json",
+    ]
+    sort_repomix_paths(mut paths)
+    // Directories come before files
+    assert paths[0] == "a/y.txt"
+    assert paths[1] == "A/x.txt"
+    assert paths[2] == "b/file.txt"
+    // Punctuation order: _ < - < .
+    assert paths[3] == ".gitignore"
+    assert paths[4] == "a_b.txt"
+    assert paths[5] == "a-b.txt"
+    assert paths[6] == "a.b.txt"
+    assert paths[7] == "AGENTS.md"
+    assert paths[8] == "blood-lint.json"
+    assert paths[9] == "readme.md"
+    assert paths[10] == "README.md"
+
+    let tree: str = render_directory_tree(paths.view_of()).to_str()?
+    assert tree.starts_with("a/\n  y.txt\nA/\n  x.txt\nb/\n  file.txt\n.gitignore")
+}
+
+test "binary detection handles extensions, BOM, null bytes, PDF, and non-UTF-8" {
+    let exts: Set<str> = binary_ext_set()
+    assert is_binary_path("img/logo.PNG", exts)
+    assert is_binary_path("lib/foo.wasm", exts)
+    assert !is_binary_path(".gitignore", exts)
+    assert !is_binary_path("src/main.blood", exts)
+    assert !is_binary_path("dir/.DS_Store", exts)
+
+    let nul_bytes: Vec<u8> = [65u8, 66u8, 0u8, 67u8]
+    assert has_zero_byte(nul_bytes.view_of())
+    assert !has_text_bom(nul_bytes.view_of())
+    assert is_binary_content_512(nul_bytes.view_of())
+
+    let pdf_bytes: str = "%PDF-1.7\n"
+    assert is_binary_content_512(pdf_bytes)
+
+    let bom_utf8: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 32u8, 72u8, 105u8, 10u8]
+    assert has_text_bom(bom_utf8.view_of())
+    assert is_valid_utf8(bom_utf8.view_of())
+    let (ts, te) = bom_strip_and_trim_bounds(bom_utf8.view_of())
+    assert ts == 4u64
+    assert te == 6u64
+
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x41u8]
+    assert has_text_bom(bad_utf8.view_of())
+    assert !is_valid_utf8(bad_utf8.view_of())
+
+    let latin1_bad: Vec<u8> = [0xC3u8, 0x28u8]
+    assert !is_valid_utf8(latin1_bad.view_of())
+
+    // Emoji U+1F600 = 4 UTF-8 bytes = 2 UTF-16 code units
+    let emoji: str = "a😀b"
+    assert utf16_len(emoji) == 4u64
+}
+
+test "xml rendering formats empty and non-empty files identically to Repomix" {
+    let f1_content: Vec<u8> = []
+    f1_content.push_str("hi")
+    let files: Vec<FileRecord> = [
+        FileRecord {
+            path: "a.txt"
+            content: move f1_content
+            orig_idx: 0u64
+            git_changes: 0u64
+            tokens: 1u64
+            utf16_chars: 2u64
+            skipped: false
+            binary_content: false
+            empty_content: false
+            suspicious_issues: 0u64
+            scan_error: ""
+        },
+        FileRecord {
+            path: "empty.txt"
+            content: []
+            orig_idx: 1u64
+            git_changes: 0u64
+            tokens: 0u64
+            utf16_chars: 0u64
+            skipped: false
+            binary_content: false
+            empty_content: true
+            suspicious_issues: 0u64
+            scan_error: ""
+        },
+    ]
+    let tree: str = "a.txt\nempty.txt"
+    let empty_diffs: GitDiffResult = GitDiffResult { work_tree: "", staged: "" }
+    let empty_logs: GitLogResult = GitLogResult { raw_log: "", commits: [] }
+    let cfg_off: Config = Config.defaults()
+    cfg_off.enable_security_check = false
+    let xml: str = render_output_document(cfg_off, tree, files.view_of(), empty_diffs, empty_logs, "").to_str()?
+    assert xml.contains("<file path=\"a.txt\">\nhi\n</file>\n\n")
+    assert xml.contains("<file path=\"empty.txt\">\n\n</file>\n\n")
+    assert xml.contains("security check has been disabled")
+    assert xml.ends_with("</files>\n")
+
+    let cfg_on: Config = Config.defaults()
+    let xml_sec: str = render_output_document(cfg_on, tree, files.view_of(), empty_diffs, empty_logs, "").to_str()?
+    assert !xml_sec.contains("security check has been disabled")
+
+    let wrap: str = build_xml_output_wrapper(cfg_off, tree, files.view_of(), empty_diffs, empty_logs, "").to_str()?
+    assert wrap.contains("<file path=\"a.txt\">\n\n</file>\n\n")
+    assert wrap.contains("<file path=\"empty.txt\">\n\n</file>\n\n")
+}
+
+test "json5 normalizer and config loader handle comments, trailing commas, and reject js/ts" {
+    let j5: str = "{\n  // line comment\n  /* block comment */\n  output: {\n    style: 'markdown',\n    showLineNumbers: true,\n  },\n  ignore: {\n    customPatterns: ['*.tmp',],\n  },\n}\n"
+    let strict: Vec<u8> = json5_to_strict_json(j5)
+    let val: std.json.Value = std.json.Value.parse_bytes(strict.view_of())?
+    let cfg: Config = Config.defaults()
+    apply_json_config(mut cfg, val)?
+    assert cfg.style is .Markdown
+    assert cfg.show_line_numbers
+    assert cfg.output_file_path == "repomix-output.md"
+    assert cfg.ignore_custom_patterns.len() == 1u64
+    assert cfg.ignore_custom_patterns[0] == "*.tmp"
+
+    provide { std.sys.Host } {
+        let rej: bool = match try load_config_file("repomix.config.ts", mut cfg) {
+            .Ok(()) => false
+            .Err(_) => true
+        }
+        assert rej
+    }
+}
+
+test "remote url and ref validation rejects injection and unsupported protocols" {
+    let ok1: GitRemoteSpec = parse_remote_spec("owner/repo", "")?
+    assert ok1.repo_url == "https://github.com/owner/repo.git"
+    let ok2: GitRemoteSpec = parse_remote_spec("https://github.com/owner/repo/tree/main/src", "")?
+    assert ok2.repo_url == "https://github.com/owner/repo.git"
+    assert ok2.branch == "main"
+    assert ok2.subpath == "src"
+
+    let bad_proto: bool = match try parse_remote_spec("file:///etc/passwd", "") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert bad_proto
+    let bad_opt: bool = match try parse_remote_spec("https://github.com/a/b?--upload-pack=evil", "") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert bad_opt
+    let bad_ref: bool = match try parse_remote_spec("owner/repo", "--upload-pack=evil") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert bad_ref
+}
+
+test "transforms strip comments, empty lines, base64, and add line numbers" {
+    let js: str = "// comment\nconst a = 1; /* block */\n\nconst b = 2;\n"
+    let no_c: str = vec_to_str(remove_comments_for_path("app.js", js).view_of())
+    assert !no_c.contains("comment")
+    assert !no_c.contains("block")
+    assert no_c.contains("const a = 1;")
+
+    let no_e: str = vec_to_str(remove_empty_lines_bytes(no_c).view_of())
+    assert no_e == "const a = 1;\nconst b = 2;"
+
+    let numbered: str = vec_to_str(add_line_numbers_bytes("a\nb\nc\nd\ne\nf\ng\nh\ni\nj").view_of())
+    assert numbered.starts_with(" 1: a\n 2: b")
+    assert numbered.ends_with("10: j")
+
+    let uri: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    let trunc: str = vec_to_str(truncate_base64_content(uri).view_of())
+    assert trunc == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB..."
+
+    assert parse_human_size_to_bytes("500kb")? == 512_000u64
+    assert parse_human_size_to_bytes("2.5mb")? == 2_621_440u64
+    assert build_split_output_path("out/repomix-output.xml", 2u64) == "out/repomix-output.2.xml"
+}
+
+test "remove_comments matches Repomix 1.19.0 replays and strip-comments quirks" {
+    // a.js: escaped slashes in regex literal keep the line
+    let a: str = "const x = s.replace(/^git:\\/\\//, 'x');"
+    assert vec_to_str(remove_comments_for_path("a.js", a).view_of()) == a
+
+    // b.js: empty string quirk (strip-comments [^\1] is [^\x01] with lazy +?) keeps // gone?
+    let b: str = "const a = '';\n// gone?\nconst b = 'x';"
+    assert vec_to_str(remove_comments_for_path("b.js", b).view_of()) == b
+
+    // c.svelte / d.vue: SFC <script> and <style lang="scss"> strip inner comments
+    let sv: str = "<script>\n// c\nlet a = 1;\n</script>"
+    assert vec_to_str(remove_comments_for_path("c.svelte", sv).view_of()) == "<script>\n\nlet a = 1;\n</script>"
+    let vu: str = "<template><!-- hi --><div>x</div></template>\n<script>\n// v\nlet a = 1;\n</script>\n<style lang=\"scss\">\n// s\n.a { background: url(http://x//y); }\n</style>"
+    assert vec_to_str(remove_comments_for_path("d.vue", vu).view_of()) == "<template><div>x</div></template>\n<script>\n\nlet a = 1;\n</script>\n<style lang=\"scss\">\n\n.a { background: url(http://x//y); }\n</style>"
+
+    // e.html: unclosed <!-- leaves no stray trailing characters
+    assert vec_to_str(remove_comments_for_path("e.html", "<div>ok</div><!-- unclosed comment").view_of()) == "<div>ok</div>"
+
+    // f.js: trailing Unicode whitespace (U+00A0, U+3000) trimmed per JS trimEnd()
+    assert vec_to_str(remove_comments_for_path("f.js", "const x = 1;  \u{00A0}\nconst y = 2;\u{3000}").view_of()) == "const x = 1;\nconst y = 2;"
+
+    // Unclosed <!-- in SFC must not stop later <script> sections from stripping
+    let sv2: str = "<!-- unclosed<script lang='ts'>/* b */\n</script>"
+    assert vec_to_str(remove_comments_for_path("u.svelte", sv2).view_of()) == "<script lang='ts'>\n</script>"
+
+    // YAML block scalar with '#' earlier on the header line still preserves indented block
+    let ym: str = "a#: |\n  # keep\n  val\nb: 1 # drop"
+    assert vec_to_str(remove_comments_for_path("c.yml", ym).view_of()) == "a#: |\n  # keep\n  val\nb: 1"
+
+    // PHP line comment requires ?> or \n terminator; Go preserves //go:; Swift nests /* */
+    assert vec_to_str(remove_comments_for_path("p.php", "<?php $a = 1; // c").view_of()) == "<?php $a = 1; // c"
+    assert vec_to_str(remove_comments_for_path("p.php", "<?php $a = 1; // c ?>ok").view_of()) == "<?php $a = 1; ?>ok"
+    assert vec_to_str(remove_comments_for_path("g.go", "//go:embed x\n// drop").view_of()) == "//go:embed x\n"
+    assert vec_to_str(remove_comments_for_path("s.swift", "/* o /* i */ o */ code").view_of()) == " code"
+    assert vec_to_str(remove_comments_for_path("q.scss", "a { b: url(http://x//y); } // drop").view_of()) == "a { b: url(http://x//y); }"
+}
+
+test "remove_comments linear-time hardening keeps exact Repomix output" {
+    // Earlier quoted SFC attribute skipping past a later </script> or </style> must not suppress its match
+    let sfc1: str = "<script '<script a=\">\" ></div>\\</div>\"a<script '\"<script />//_\\\"</script  ><style '\\<style></style>"
+    assert vec_to_str(remove_comments_for_path("f1.svelte", sfc1).view_of()) == "<script '<script a=\">\" ></div>\\</div>\"a<script '\"<script /></script  ><style '\\<style></style>"
+    let sfc2: str = "<style \"*/<style lang=\"scss\">_--><style \t\u{2028}<!-- </script></script  >__REPOMIX_URL_<script \"<script xx</style >x<script><script"
+    assert vec_to_str(remove_comments_for_path("f2.svelte", sfc2).view_of()) == sfc2
+
+    // Repeated unclosed SFC openers stay exact
+    let html_rep: str = "<!--<!--<!--"
+    assert vec_to_str(remove_comments_for_path("u.vue", html_rep).view_of()) == ""
+    let sc_rep: str = "<script><script><script>"
+    assert vec_to_str(remove_comments_for_path("u.vue", sc_rep).view_of()) == sc_rep
+    let sc_q: str = "<script \"<script \"<script \""
+    assert vec_to_str(remove_comments_for_path("u.vue", sc_q).view_of()) == sc_q
+    let sc_self: str = "<script <script <script />"
+    assert vec_to_str(remove_comments_for_path("u.vue", sc_self).view_of()) == sc_self
+
+    // SCSS marker collision with long underscore run + unclosed url( + escaped unclosed quotes
+    let scss_m: str = "__REPOMIX_URL_____ url(http://a//b) // c"
+    assert vec_to_str(remove_comments_for_path("m.scss", scss_m).view_of()) == "__REPOMIX_URL_____ url(http://a//b)"
+    let scss_m2: str = "__REPOMIX_URL___REPOMIX_URL__ url(http://a//b) // c"
+    assert vec_to_str(remove_comments_for_path("m2.scss", scss_m2).view_of()) == "__REPOMIX_URL___REPOMIX_URL__ url(http://a//b)"
+    let scss_u: str = "url(url(url(\nurl(http://a//b) // c"
+    assert vec_to_str(remove_comments_for_path("u.scss", scss_u).view_of()) == "url(url(url(\nurl(http://a//b)"
+    let scss_dq: str = "\"\\\"\\\"\\\"\n// c"
+    assert vec_to_str(remove_comments_for_path("q.scss", scss_dq).view_of()) == "\"\\\"\\\"\\\"\n"
+    let scss_sq: str = "'\\'\\'\\'\n// c"
+    assert vec_to_str(remove_comments_for_path("q2.scss", scss_sq).view_of()) == "'\\'\\'\\'\n"
+
+    // PHP unclosed line comments respect \r and ?> boundaries
+    assert vec_to_str(remove_comments_for_path("p1.php", "<?php ###\r# x ?>ok").view_of()) == "<?php ###\r?>ok"
+    assert vec_to_str(remove_comments_for_path("p2.php", "<?php //////?>ok").view_of()) == "<?php ?>ok"
+}
+
+test "unsupported flags fail loudly" {
+    provide { std.sys.Host } {
+        let a1: [str; 1] = ["--mcp"]
+        assert match try resolve_cli_and_config(a1, ".") { .Ok(_) => false, .Err(_) => true }
+        let a2: [str; 1] = ["--watch"]
+        assert match try resolve_cli_and_config(a2, ".") { .Ok(_) => false, .Err(_) => true }
+        let a3: [str; 1] = ["--remote-trust-config"]
+        assert match try resolve_cli_and_config(a3, ".") { .Ok(_) => false, .Err(_) => true }
+        let a4: [str; 1] = ["--skill-generate"]
+        assert match try resolve_cli_and_config(a4, ".") { .Ok(_) => false, .Err(_) => true }
+        let a5: [str; 3] = ["--stdout", "--split-output", "1mb"]
+        assert match try resolve_cli_and_config(a5, ".") { .Ok(_) => false, .Err(_) => true }
+    }
+}
+
+test "embedded vocabularies load all 5 encodings with zero external files" {
+    provide { NativeAssets } {
+        let tok_o200k: pulse.Tokenizer = load_embedded_tokenizer("o200k_base")?
+        assert tok_o200k.count_ordinary("Hello, world!") == 4u64
+        assert tok_o200k.count_ordinary("<|endoftext|>") > 1u64
+
+        let tok_cl100k: pulse.Tokenizer = load_embedded_tokenizer("cl100k_base")?
+        assert tok_cl100k.count_ordinary("Hello, world!") == 4u64
+
+        let tok_p50k: pulse.Tokenizer = load_embedded_tokenizer("p50k_base")?
+        assert tok_p50k.count_ordinary("Hello, world!") == 4u64
+
+        let tok_p50k_edit: pulse.Tokenizer = load_embedded_tokenizer("p50k_edit")?
+        assert tok_p50k_edit.count_ordinary("Hello, world!") == 4u64
+
+        let tok_r50k: pulse.Tokenizer = load_embedded_tokenizer("r50k_base")?
+        assert tok_r50k.count_ordinary("Hello, world!") == 4u64
+
+        let bad_ok: bool = match try load_embedded_tokenizer("unknown_enc") {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert bad_ok
+    }
+}
+
+priv fn vec_to_str(v: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.len)
+    b.push_bytes(v)
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+test "non-utf8 decoder handles utf16le, utf16be, win1252, shift_jis, gbk, and bad surrogates" {
+    let tables: EncodingTables = provide { NativeAssets } { EncodingTables.load()? }
+
+    // UTF-16 LE with BOM: "Hi!"
+    let u16le: Vec<u8> = [0xFFu8, 0xFEu8, 0x48u8, 0x00u8, 0x69u8, 0x00u8, 0x21u8, 0x00u8]
+    let d1: DecodeResult = decode_file_bytes(u16le.view_of(), tables)
+    assert match d1 {
+        .Decoded(v) => vec_to_str(v.view_of()) == "Hi!"
+        _ => false
+    }
+
+    // UTF-16 BE with BOM: "Hi!"
+    let u16be: Vec<u8> = [0xFEu8, 0xFFu8, 0x00u8, 0x48u8, 0x00u8, 0x69u8, 0x00u8, 0x21u8]
+    let d2: DecodeResult = decode_file_bytes(u16be.view_of(), tables)
+    assert match d2 {
+        .Decoded(v) => vec_to_str(v.view_of()) == "Hi!"
+        _ => false
+    }
+
+    // Windows-1252 with realistic ASCII ratio (<10% high bytes so isbinaryfile treats as text):
+    let w1252: Vec<u8> = []
+    w1252.push_str("This is a Windows-1252 sentence with Caf")
+    w1252.push(0xE9u8)
+    w1252.push_str(" and price ")
+    w1252.push(0x80u8)
+    w1252.push_str("100.\n")
+    let d3: DecodeResult = decode_file_bytes(w1252.view_of(), tables)
+    assert match d3 {
+        .Decoded(v) => vec_to_str(v.view_of()) == "This is a Windows-1252 sentence with Café and price €100.\n"
+        _ => false
+    }
+
+    // Shift_JIS mixed with ASCII code (<10% high bytes): "こんにちは" (82 B1 82 F1 82 C9 82 BF 82 CD)
+    let sjis: Vec<u8> = []
+    sjis.push_str("// Shift_JIS test source file with standard ASCII code padding around Japanese greeting string literal\nconst msg = \"")
+    let sjis_jp: [u8; 10] = [0x82u8, 0xB1u8, 0x82u8, 0xF1u8, 0x82u8, 0xC9u8, 0x82u8, 0xBFu8, 0x82u8, 0xCDu8]
+    for b in sjis_jp { sjis.push(b) }
+    sjis.push_str("\";\n")
+    let d4: DecodeResult = decode_file_bytes(sjis.view_of(), tables)
+    assert match d4 {
+        .Decoded(v) => vec_to_str(v.view_of()).contains("こんにちは")
+        _ => false
+    }
+
+    // Short ASCII-padded GBK bytes follow jschardet 4.1.0 / Repomix 1.19.0 (detected as iso8859-15):
+    let gbk_short: Vec<u8> = []
+    gbk_short.push_str("// GBK test source file with standard ASCII code padding around Chinese greeting string literal\nconst msg = \"")
+    let gbk_cn: [u8; 8] = [0xC4u8, 0xE3u8, 0xBAu8, 0xC3u8, 0xCAu8, 0xC0u8, 0xBDu8, 0xE7u8]
+    for b in gbk_cn { gbk_short.push(b) }
+    gbk_short.push_str("\";\n")
+    assert jschardet_detect_name(gbk_short.view_of(), tables.jd) is .Some("iso8859-15")
+    let d5: DecodeResult = decode_file_bytes(gbk_short.view_of(), tables)
+    assert match d5 {
+        .Decoded(v) => vec_to_str(v.view_of()).contains("ÄãºÃÊÀœç")
+        _ => false
+    }
+
+    // Genuine GB18030 text detected as GB18030 and decoded identically to iconv-lite:
+    let gbk_full: [u8; 66] = [
+        0xC4u8, 0xE3u8, 0xBAu8, 0xC3u8, 0xCAu8, 0xC0u8, 0xBDu8, 0xE7u8, 0xA3u8, 0xACu8, 0xBDu8, 0xF1u8,
+        0xCCu8, 0xECu8, 0xCCu8, 0xECu8, 0xC6u8, 0xF8u8, 0xB7u8, 0xC7u8, 0xB3u8, 0xA3u8, 0xBAu8, 0xC3u8,
+        0xA3u8, 0xACu8, 0xBBu8, 0xB6u8, 0xD3u8, 0xADu8, 0xCAu8, 0xB9u8, 0xD3u8, 0xC3u8, 0xB4u8, 0xFAu8,
+        0xC2u8, 0xEBu8, 0xB4u8, 0xF2u8, 0xB0u8, 0xFCu8, 0xB9u8, 0xA4u8, 0xBEu8, 0xDFu8, 0xA1u8, 0xA3u8,
+        0xCCu8, 0xECu8, 0xB5u8, 0xD8u8, 0xD0u8, 0xFEu8, 0xBBu8, 0xC6u8, 0xD3u8, 0xEEu8, 0xD6u8, 0xE6u8,
+        0xBAu8, 0xE9u8, 0xBBu8, 0xC4u8, 0xA1u8, 0xA3u8,
+    ]
+    assert jschardet_detect_name(gbk_full, tables.jd) is .Some("GB18030")
+    let d5b: Option<Vec<u8>> = decode_with_encoding(gbk_full, tables.jd.id_gb18030, tables)
+    assert match d5b {
+        .Some(v) => vec_to_str(v.view_of()) == "你好世界，今天天气非常好，欢迎使用代码打包工具。天地玄黄宇宙洪荒。"
+        .None => false
+    }
+
+    // Lone UTF-16 surrogate -> EncodingError
+    let bad_u16: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8, 0xD8u8]
+    let d6: DecodeResult = decode_file_bytes(bad_u16.view_of(), tables)
+    assert d6 is .EncodingError
+
+    // Fast path keeps valid UTF-8 (with and without BOM) on Utf8Slice without loading tables
+    let plain_u8: Vec<u8> = []
+    plain_u8.push_str("hello utf-8")
+    assert decode_fast_path(plain_u8.view_of()) is .Utf8Slice(0u64)
+    let bom_u8: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    bom_u8.push_str("hello bom")
+    assert decode_fast_path(bom_u8.view_of()) is .Utf8Slice(3u64)
+
+    // Secret check still catches a synthetic secret inside a decoded ISO-8859-2 file
+    let iso2_secret: Vec<u8> = []
+    iso2_secret.push_str("Informace o skladov")
+    iso2_secret.push(0xFDu8)
+    iso2_secret.push_str("ch z")
+    iso2_secret.push(0xE1u8)
+    iso2_secret.push_str("sob")
+    iso2_secret.push(0xE1u8)
+    iso2_secret.push_str("ch. token = ghp_")
+    for _ in 0u64..36u64 { iso2_secret.push('x') }
+    iso2_secret.push('\n')
+    let ds: DecodeResult = decode_file_bytes(iso2_secret.view_of(), tables)
+    assert match ds {
+        .Decoded(v) => is_flagged("note.txt", vec_to_str(v.view_of()))
+        _ => false
+    }
+
+    // Control-byte binary file returns null detection and skips with BinaryContent/EncodingError
+    let bin_like: Vec<u8> = []
+    bin_like.push_str("fu R()\n")
+    bin_like.push(0x1Bu8)
+    bin_like.push(0x01u8)
+    bin_like.push(0xBCu8)
+    bin_like.push_str("test\n")
+    assert jschardet_detect_name(bin_like.view_of(), tables.jd) is .None
+}
+
+test "encoding parity handles UTF-32 partial tail, iconv cp864 low byte, and Big5 combining seq" {
+    let tables: EncodingTables = provide { NativeAssets } { EncodingTables.load()? }
+    // UTF-32 BE partial trailing code unit -> EncodingError (matching iconv-lite U+FFFD)
+    let u32_part: [u8; 7] = [0x00u8, 0x00u8, 0xFEu8, 0xFFu8, 0x00u8, 0x00u8, 0x41u8]
+    assert decode_with_encoding(u32_part, tables.jd.id_utf32_be, tables) is .None
+    // cp864 maps 0x25 ('%') to U+066A (Arabic percent sign)
+    let cp864_id: u8 = 0xFFu8
+    for i in 0u64..tables.jd.encs.len() {
+        if tables.jd.encs[i].name == "cp864" { cp864_id = i.to_u8(); break }
+    }
+    assert cp864_id != 0xFFu8
+    let pct: [u8; 1] = [0x25u8]
+    assert match decode_with_encoding(pct, cp864_id, tables) {
+        .Some(v) => vec_to_str(v.view_of()) == "٪"
+        .None => false
+    }
+    // Unsupported encoding (cp1006 missing from iconv-lite) fails back to UTF-8 -> .None on high byte
+    let cp1006_id: u8 = 0xFFu8
+    for i in 0u64..tables.jd.encs.len() {
+        if tables.jd.encs[i].name == "cp1006" { cp1006_id = i.to_u8(); break }
+    }
+    assert cp1006_id != 0xFFu8
+    let hi: [u8; 1] = [0xA1u8]
+    assert decode_with_encoding(hi, cp1006_id, tables) is .None
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() * n)
+    for _ in 0u64..n {
+        b.push_str(s)
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_flagged(file_path: str, content: str) -> bool {
+    match scan_secrets(file_path, content) {
+        .Suspicious(_) => true
+        .ScanError(_) => true
+        .Clean => false
+    }
+}
+
+test "secret scanner detects synthetic tokens and respects allowlists and comment directives" {
+    // Build synthetic values at runtime so no static tokens exist in source
+    let aws_ex_val: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    let aws_ex: str = "AWS_SECRET_ACCESS_KEY=${aws_ex_val}"
+    assert !is_flagged("a.env", aws_ex)
+    let aws_rand: str = repeat_str("Ab12Cd34", 5u64)
+    let aws_pos: str = "AWS_SECRET_ACCESS_KEY=${aws_rand}"
+    assert is_flagged("a.env", aws_pos)
+
+    // GitHub classic + Unicode letter lookbehind
+    let gh_body: str = repeat_str("a1B2c3", 6u64)
+    let gh_pref: str = "ghp"
+    let gh_pos: str = "tok=${gh_pref}_${gh_body}"
+    assert is_flagged("a.txt", gh_pos)
+    let gh_glued: str = "x${gh_pref}_${gh_body}"
+    assert !is_flagged("a.txt", gh_glued)
+    let gh_unicode_glued: str = "あ${gh_pref}_${gh_body}"
+    assert !is_flagged("a.txt", gh_unicode_glued)
+
+    // Comment filters: disable-next-line, disable-line, disable/enable
+    let dis_next: str = "// secretlint-disable-next-line\n${gh_pos}\n"
+    assert !is_flagged("a.txt", dis_next)
+    let dis_rule: str = "// secretlint-disable-next-line @secretlint/secretlint-rule-github\n${gh_pos}\n"
+    assert !is_flagged("a.txt", dis_rule)
+    let dis_wrong_rule: str = "// secretlint-disable-next-line @secretlint/secretlint-rule-stripe\n${gh_pos}\n"
+    assert is_flagged("a.txt", dis_wrong_rule)
+    let dis_block: str = "// secretlint-disable\n${gh_pos}\n// secretlint-enable\n"
+    assert !is_flagged("a.txt", dis_block)
+    let dis_block_dash: str = "/* secretlint-disable -- reason */\n${gh_pos}\n/* secretlint-enable -- done */\n"
+    assert !is_flagged("a.txt", dis_block_dash)
+    let dis_re_enabled: str = "// secretlint-disable\nok\n// secretlint-enable\n${gh_pos}\n"
+    assert is_flagged("a.txt", dis_re_enabled)
+
+    // Database connection string built-in filters
+    assert !is_flagged("a.txt", "postgres://alice:password@db.example.com/app")
+    assert !is_flagged("a.txt", "postgres://alice:alice@db.example.com/app")
+    assert !is_flagged("a.txt", "postgres://alice:aaaa@db.example.com/app")
+    assert !is_flagged("a.txt", "postgres://alice:$${DB_PASS}@db.example.com/app")
+    assert is_flagged("a.txt", "postgres://alice:s3cr3tP4ss!@db.example.com/app")
+}
+
+test "safe output writer overwrites without breaking symlinks" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-write")?
+        let root: str = tmp.path()
+        let res: Result<(), std.sys.IoError> = try {
+            let target: str = std.path.join(root, "real.xml")
+            let link: str = std.path.join(root, "link.xml")
+            std.sys.write_text(target, "old-long-content-1234567890")?
+            std.sys.Fs.symlink(target, link)?
+            let w1: Result<(), str> = provide { NativeAssets } { write_output_file_safe(link, "new-short") }
+            assert w1 is .Ok(())
+            let st: std.sys.Stat = std.sys.Fs.stat(link)?
+            assert st.kind is std.sys.FileKind.Symlink
+            let got: str = std.sys.Fs.read_text(target) catch {
+                std.sys.IoError { .. } => ""
+                std.Malformed { .. } => ""
+            }
+            assert got == "new-short"
+
+            // Hardlink preservation: both links must see the new content
+            let hl1: str = std.path.join(root, "hl1.xml")
+            let hl2: str = std.path.join(root, "hl2.xml")
+            std.sys.write_text(hl1, "old-hl")?
+            let ln_cmd: std.sys.Command = std.sys.command("ln")
+            std.sys.arg(mut ln_cmd, hl1.clone())
+            std.sys.arg(mut ln_cmd, hl2.clone())
+            let _: Option<std.sys.Output> = try std.sys.Process.run(ln_cmd)
+            let w_hl: Result<(), str> = provide { NativeAssets } { write_output_file_safe(hl1, "new-hl-content") }
+            assert w_hl is .Ok(())
+            let got_hl2: str = std.sys.Fs.read_text(hl2) catch {
+                std.sys.IoError { .. } => ""
+                std.Malformed { .. } => ""
+            }
+            assert got_hl2 == "new-hl-content"
+
+            // Read-only dir with writable existing file: must write in place
+            let ro_dir: str = std.path.join(root, "ro_dir")
+            std.sys.Fs.make_dir_all(ro_dir)?
+            let ro_file: str = std.path.join(ro_dir, "out.xml")
+            std.sys.write_text(ro_file, "old-ro")?
+            let ch1: std.sys.Command = std.sys.command("chmod")
+            std.sys.arg(mut ch1, "0555")
+            std.sys.arg(mut ch1, ro_dir.clone())
+            let _: Option<std.sys.Output> = try std.sys.Process.run(ch1)
+            let w_ro: Result<(), str> = provide { NativeAssets } { write_output_file_safe(ro_file, "new-ro-content") }
+            let ch2: std.sys.Command = std.sys.command("chmod")
+            std.sys.arg(mut ch2, "0755")
+            std.sys.arg(mut ch2, ro_dir.clone())
+            let _: Option<std.sys.Output> = try std.sys.Process.run(ch2)
+            assert w_ro is .Ok(())
+            let got_ro: str = std.sys.Fs.read_text(ro_file) catch {
+                std.sys.IoError { .. } => ""
+                std.Malformed { .. } => ""
+            }
+            assert got_ro == "new-ro-content"
+
+            // Embedded NUL in path must be rejected by C writer
+            let nul_path: str = "${root}/bad\0name.xml"
+            let w_nul: Result<(), str> = provide { NativeAssets } { write_output_file_safe(nul_path, "x") }
+            assert w_nul is .Err(_)
+        }
+        tmp.close()?
+        res?
+    }
+}
+
+test "qa1: secretlint-disable-line and disable-next-line do not apply on last line without trailing newline" {
+    let tables: EncodingTables = provide { NativeAssets } { EncodingTables.load()? }
+    let gh_body: str = repeat_str("a1B2c3", 6u64)
+    let gh_tok: str = "t=ghp_${gh_body}"
+
+    // LF without final newline -> must STILL be flagged (matches secretlint StructuredSource NaN end)
+    let lf_no_nl: str = "// secretlint-disable-next-line\n${gh_tok}"
+    assert is_flagged("a.txt", lf_no_nl)
+
+    // CRLF without final newline -> must STILL be flagged
+    let crlf_no_nl: str = "// secretlint-disable-next-line\r\n${gh_tok}"
+    assert is_flagged("a.txt", crlf_no_nl)
+
+    // CRLF WITH final newline -> disabled
+    let crlf_with_nl: str = "// secretlint-disable-next-line\r\n${gh_tok}\r\n"
+    assert !is_flagged("a.txt", crlf_with_nl)
+
+    // One-line file disable-line without final newline -> must STILL be flagged
+    let one_no_nl: str = "${gh_tok} // secretlint-disable-line"
+    assert is_flagged("a.txt", one_no_nl)
+
+    // One-line file disable-line WITH final newline -> disabled
+    let one_with_nl: str = "${gh_tok} // secretlint-disable-line\n"
+    assert !is_flagged("a.txt", one_with_nl)
+
+    // UTF-16 LE BOM without final newline -> must STILL be flagged
+    let u16_no_nl: Vec<u8> = [0xFFu8, 0xFEu8]
+    let src_bytes: [u8] = lf_no_nl
+    for i in 0u64..src_bytes.len {
+        u16_no_nl.push(src_bytes[i])
+        u16_no_nl.push(0u8)
+    }
+    let dec1: DecodeResult = decode_file_bytes(u16_no_nl.view_of(), tables)
+    assert match dec1 {
+        .Decoded(v) => is_flagged("u16.txt", vec_to_str(v.view_of()))
+        _ => false
+    }
+
+    // UTF-16 LE BOM WITH final newline -> disabled
+    let u16_with_nl: Vec<u8> = [0xFFu8, 0xFEu8]
+    let lf_with_nl: str = "// secretlint-disable-next-line\n${gh_tok}\n"
+    let src2: [u8] = lf_with_nl
+    for i in 0u64..src2.len {
+        u16_with_nl.push(src2[i])
+        u16_with_nl.push(0u8)
+    }
+    let dec2: DecodeResult = decode_file_bytes(u16_with_nl.view_of(), tables)
+    assert match dec2 {
+        .Decoded(v) => !is_flagged("u16.txt", vec_to_str(v.view_of()))
+        _ => false
+    }
+}
+
+test "qa5: npm x-oauth-basic catches exact 256-char token in package.json" {
+    let tok256: str = "${repeat_str("a", 255u64)}."
+    let pkg256: str = "{\"dep\":\"https://${tok256}:x-oauth-basic@github.com/org/repo.git\"}\n"
+    assert is_flagged("package.json", pkg256)
+    let tok257: str = "${repeat_str("a", 256u64)}."
+    let pkg257: str = "{\"dep\":\"https://${tok257}:x-oauth-basic@github.com/org/repo.git\"}\n"
+    assert !is_flagged("package.json", pkg257)
+}
+
+test "qa2: localeCompare sorts emoji and symbols before currency, digits, Latin, and scripts" {
+    assert cmp_locale("-dash.txt", "😀.py") is .Less
+    assert cmp_locale("😀.py", "$$usd.txt") is .Less
+    assert cmp_locale("$$usd.txt", "0.txt") is .Less
+    assert cmp_locale("😀.py", "9.txt") is .Less
+    assert cmp_locale("9.txt", "a.txt") is .Less
+    assert cmp_locale("a.txt", "é.txt") is .Less
+    assert cmp_locale("é.txt", "f.txt") is .Less
+    assert cmp_locale("z.txt", "α.txt") is .Less
+    assert cmp_locale("α.txt", "а.txt") is .Less
+    assert cmp_locale("а.txt", "ا.txt") is .Less
+    assert cmp_locale("ا.txt", "বাংলা.txt") is .Less
+    assert cmp_locale("বাংলা.txt", "가.txt") is .Less
+    assert cmp_locale("가.txt", "あ.txt") is .Less
+    assert cmp_locale("あ.txt", "中.txt") is .Less
+    // Accented Latin folding beyond a/e
+    assert cmp_locale("n.txt", "ñ.txt") is .Less
+    assert cmp_locale("ñ.txt", "o.txt") is .Less
+    assert cmp_locale("c.txt", "ç.txt") is .Less
+    assert cmp_locale("ç.txt", "d.txt") is .Less
+    assert cmp_locale("u.txt", "ü.txt") is .Less
+    assert cmp_locale("ü.txt", "v.txt") is .Less
+}
+
+test "qa3: resolve_git_binary respects #! wrappers and ignores relative PATH entries" {
+    provide { std.sys.Host, NativeAssets } {
+        let bin: str = resolve_git_binary()
+        assert !bin.is_empty()
+        let v_args: [str; 1] = ["--version"]
+        let ver: Option<str> = run_git_capture_stdout(v_args)
+        assert match ver {
+            .Some(s) => s.contains("git version")
+            .None => false
+        }
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-git-path")?
+        let res: Result<(), std.sys.IoError> = try {
+            let root: str = tmp.path()
+            let shim_dir: str = std.path.join(root, "shim")
+            let noexec_dir: str = std.path.join(root, "noexec")
+            std.sys.Fs.make_dir_all(shim_dir)?
+            std.sys.Fs.make_dir_all(noexec_dir)?
+            let shim_git: str = std.path.join(shim_dir, "git")
+            let noexec_git: str = std.path.join(noexec_dir, "git")
+            std.sys.write_text(shim_git, "#!/bin/sh\nexec /usr/bin/git \"$@\"\n")?
+            let c1: std.sys.Command = std.sys.command("chmod")
+            std.sys.arg(mut c1, "0755")
+            std.sys.arg(mut c1, shim_git.clone())
+            let _: Option<std.sys.Output> = try std.sys.Process.run(c1)
+            std.sys.write_text(noexec_git, "#!/bin/sh\n")?
+            let c2: std.sys.Command = std.sys.command("chmod")
+            std.sys.arg(mut c2, "0644")
+            std.sys.arg(mut c2, noexec_git.clone())
+            let _: Option<std.sys.Output> = try std.sys.Process.run(c2)
+
+            // Relative entry "." and non-executable entry must be skipped; #! wrapper must be chosen.
+            let got1: str = resolve_executable_in_path(".:${noexec_dir}:${shim_dir}:/usr/bin:/bin", "git")
+            assert got1 == shim_git
+
+            // Relative-only PATH must never fall back to bare "git"
+            let got2: str = resolve_executable_in_path(".:./bin:relative/dir", "git")
+            assert got2.is_empty()
+        }
+        tmp.close()?
+        res?
+    }
+}
+
+test "qa4: --include-logs-count 0 and includeLogsCount 0 are rejected" {
+    provide { std.sys.Host } {
+        let a1: [str; 2] = ["--include-logs-count", "0"]
+        assert match try resolve_cli_and_config(a1, ".") { .Ok(_) => false, .Err(_) => true }
+        let a2: [str; 3] = ["--include-logs", "--include-logs-count", "0"]
+        assert match try resolve_cli_and_config(a2, ".") { .Ok(_) => false, .Err(_) => true }
+    }
+    let j: str = "{\"output\":{\"git\":{\"includeLogsCount\":0}}}"
+    let v: std.json.Value = std.json.Value.parse_bytes(j)?
+    let cfg: Config = Config.defaults()
+    assert match try apply_json_config(mut cfg, v) { .Ok(()) => false, .Err(_) => true }
+}
+
+test "qa6_qa8: remote rejects subpath traversal, symlink escape, git@ flag injection, and https credentials" {
+    // Subpath traversal & bad chars
+    assert match try parse_remote_spec("https://github.com/o/r/tree/main/../victim", "") { .Ok(_) => false, .Err(_) => true }
+    assert match try parse_remote_spec("https://github.com/o/r/tree/main/./sub", "") { .Ok(_) => false, .Err(_) => true }
+    assert match try parse_remote_spec("https://github.com/o/r/tree/main/%2e%2e/victim", "") { .Ok(_) => false, .Err(_) => true }
+    assert match try parse_remote_spec("https://github.com/o/r/tree/main/a\\b", "") { .Ok(_) => false, .Err(_) => true }
+    assert match try validate_remote_subpath("a\0b") { .Ok(()) => false, .Err(_) => true }
+    // Metadata endpoints with explicit ports (IPv4, hostname, and IPv6) must be blocked
+    assert match try validate_git_url("https://metadata.google.internal:443/o/r.git") { .Ok(()) => false, .Err(_) => true }
+    assert match try validate_git_url("https://100.100.100.200:80/o/r.git") { .Ok(()) => false, .Err(_) => true }
+    assert match try validate_git_url("https://169.254.169.254:8080/o/r.git") { .Ok(()) => false, .Err(_) => true }
+    assert match try validate_git_url("https://[fd00:ec2::254]:443/o/r.git") { .Ok(()) => false, .Err(_) => true }
+    assert match try validate_git_url("https://[::ffff:169.254.169.254]:80/o/r.git") { .Ok(()) => false, .Err(_) => true }
+    assert match try validate_git_url("https://github.com:443/o/r.git") { .Ok(()) => true, .Err(_) => false }
+    // Slash branch names: /tree/feat/foo with --remote-branch feat/foo and ref resolution
+    let sp_slash: GitRemoteSpec = parse_remote_spec("https://github.com/o/r/tree/feat/foo", "feat/foo")?
+    assert sp_slash.branch == "feat/foo"
+    assert sp_slash.subpath.is_empty()
+    let sp_slash_sub: GitRemoteSpec = parse_remote_spec("https://github.com/o/r/tree/feat/foo/src/pkg", "feat/foo")?
+    assert sp_slash_sub.branch == "feat/foo"
+    assert sp_slash_sub.subpath == "src/pkg"
+    let sp_ambig: GitRemoteSpec = parse_remote_spec("https://github.com/o/r/tree/feat/foo/src", "")?
+    assert sp_ambig.tree_tail == "feat/foo/src"
+    let refs_ok: [str; 2] = ["main", "feat/foo"]
+    let sp_res: GitRemoteSpec = resolve_tree_tail_against_refs(sp_ambig, refs_ok)?
+    assert sp_res.branch == "feat/foo"
+    assert sp_res.subpath == "src"
+    let sp_unres: GitRemoteSpec = parse_remote_spec("https://github.com/o/r/tree/feat/missing/src", "")?
+    assert match try resolve_tree_tail_against_refs(sp_unres, refs_ok) { .Ok(_) => false, .Err(_) => true }
+
+    // Sanitized git error reporting: preserves git message while redacting credentials
+    let e1: str = sanitize_git_error("fatal: repository 'https://alice:s3cr3t@github.com/o/r.git/' not found\n")
+    assert e1.contains("not found")
+    assert !e1.contains("s3cr3t")
+    assert !e1.contains("alice")
+    assert e1.contains("https://[REDACTED]@github.com/o/r.git/")
+    let e2: str = sanitize_git_error("error: Authorization: Bearer mySecretToken123 failed")
+    assert !e2.contains("mySecretToken123")
+    assert e2.contains("Bearer [REDACTED]")
+
+    // Symlink escape inside clone dir must be rejected by resolve_remote_target_within_clone
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-remote-esc")?
+        let root: str = tmp.path()
+        let clone_dir: str = std.path.join(root, "clone")
+        let victim_dir: str = std.path.join(root, "victim")
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(std.path.join(clone_dir, "ok_sub"))?
+            std.sys.Fs.make_dir_all(victim_dir)?
+            std.sys.Fs.symlink(victim_dir, std.path.join(clone_dir, "escape_link"))?
+            let ok_r: bool = match try resolve_remote_target_within_clone(clone_dir, "ok_sub") { .Ok(_) => true, .Err(_) => false }
+            assert ok_r
+            let esc_r: bool = match try resolve_remote_target_within_clone(clone_dir, "escape_link") { .Ok(_) => false, .Err(_) => true }
+            assert esc_r
+        }
+        tmp.close()?
+        res?
+    }
+    // git@ host injection
+    assert match try parse_remote_spec("git@-oProxyCommand=echo:o/r", "") { .Ok(_) => false, .Err(_) => true }
+    assert match try parse_remote_spec("git@:o/r", "") { .Ok(_) => false, .Err(_) => true }
+    assert match try parse_remote_spec("git@bad$$host:o/r", "") { .Ok(_) => false, .Err(_) => true }
+    assert match try parse_remote_spec("git@github.com:owner/repo.git", "") { .Ok(_) => true, .Err(_) => false }
+    // HTTPS embedded credentials refused without echoing credentials
+    let cred_res: Result<GitRemoteSpec, GitRemoteError> = try parse_remote_spec("https://myuser:supersecretpass99@github.com/o/r", "")
+    assert match cred_res {
+        .Ok(_) => false
+        .Err(e) => !e.msg.contains("supersecretpass99") && !e.msg.contains("myuser")
+    }
+}
+
+test "qa9: --stdin rejects directory arguments and respects ignore files and default patterns" {
+    provide { std.sys.Host } {
+        let a1: [str; 2] = ["--stdin", "somedir"]
+        assert match try resolve_cli_and_config(a1, ".") { .Ok(_) => false, .Err(_) => true }
+        let a2: [str; 3] = ["--stdin", "a", "b"]
+        assert match try resolve_cli_and_config(a2, ".") { .Ok(_) => false, .Err(_) => true }
+        let a3: [str; 1] = ["--stdin"]
+        assert match try resolve_cli_and_config(a3, ".") { .Ok(_) => true, .Err(_) => false }
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-stdin-ig")?
+        let raw_root: str = tmp.path()
+        let res: Option<()> = try {
+            let root: str = std.sys.Fs.resolve(raw_root)?
+            std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "node_modules/pkg"))?
+            std.sys.write_text(std.path.join(root, ".gitignore"), "gi.txt\n")?
+            std.sys.write_text(std.path.join(root, ".ignore"), "dot.txt\n")?
+            std.sys.write_text(std.path.join(root, ".repomixignore"), "rmi.txt\n")?
+            std.sys.write_text(std.path.join(root, "sub/.gitignore"), "subgi.txt\n")?
+            let p_keep: str = std.path.join(root, "keep.txt")
+            let p_gi: str = std.path.join(root, "gi.txt")
+            let p_dot: str = std.path.join(root, "dot.txt")
+            let p_rmi: str = std.path.join(root, "rmi.txt")
+            let p_subgi: str = std.path.join(root, "sub/subgi.txt")
+            let p_env: str = std.path.join(root, ".env")
+            let p_nm: str = std.path.join(root, "node_modules/pkg/index.js")
+            std.sys.write_text(p_keep, "ok")?
+            std.sys.write_text(p_gi, "no")?
+            std.sys.write_text(p_dot, "no")?
+            std.sys.write_text(p_rmi, "no")?
+            std.sys.write_text(p_subgi, "no")?
+            std.sys.write_text(p_env, "SECRET=1")?
+            std.sys.write_text(p_nm, "no")?
+
+            let all_in: [str; 7] = [p_keep.clone(), p_gi.clone(), p_dot.clone(), p_rmi.clone(), p_subgi.clone(), p_env.clone(), p_nm.clone()]
+            let opts: DiscoverOptions = DiscoverOptions {
+                output_rel: ""
+                use_gitignore: true
+                use_dot_ignore: true
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: []
+                include_empty_directories: false
+            }
+            let got: Vec<str> = filter_stdin_paths(root, all_in, opts)?
+            assert got.len() == 1u64
+            assert got[0] == p_keep
+            ()
+        }
+        tmp.close()?
+        assert res is .Some(())
+    }
+}
+
+test "qa8: trailing-slash ignore patterns match Repomix/globby file-pruning rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-dir-pat")?
+        let res: Option<()> = try {
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+            std.sys.write_text(std.path.join(root, ".gitignore"), "/.clangd/\nfoo/\n/dir*/\n*.d/\n")?
+            std.sys.write_text(std.path.join(root, ".clangd"), "root clangd file")?
+            std.sys.write_text(std.path.join(root, "sub/.clangd"), "sub clangd file")?
+            std.sys.write_text(std.path.join(root, "foo"), "root foo file")?
+            std.sys.write_text(std.path.join(root, "sub/foo"), "sub foo file")?
+            std.sys.write_text(std.path.join(root, "dir1"), "anchored wildcard file")?
+            std.sys.write_text(std.path.join(root, "a.d"), "unanchored wildcard file")?
+            std.sys.write_text(std.path.join(root, "keep.txt"), "keep")?
+
+            let found: Vec<str> = discover_files(root, "")?
+            let has_root_clangd: bool = false
+            let has_sub_clangd: bool = false
+            let has_foo: bool = false
+            let has_sub_foo: bool = false
+            let has_dir1: bool = false
+            let has_ad: bool = false
+            let has_keep: bool = false
+            for f in found {
+                if f == ".clangd" { has_root_clangd = true }
+                if f == "sub/.clangd" { has_sub_clangd = true }
+                if f == "foo" { has_foo = true }
+                if f == "sub/foo" { has_sub_foo = true }
+                if f == "dir1" { has_dir1 = true }
+                if f == "a.d" { has_ad = true }
+                if f == "keep.txt" { has_keep = true }
+            }
+            assert !has_root_clangd
+            assert has_sub_clangd
+            assert !has_foo
+            assert !has_sub_foo
+            assert has_dir1
+            assert !has_ad
+            assert has_keep
+            ()
+        }
+        tmp.close()?
+        assert res is .Some(())
+    }
+}
+
+test "ignore backslash escapes match picomatch word-boundary semantics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts: PicoOptions = PicoOptions.default_fg()
+        assert !picomatch_compile("\\b/*", opts).is_match("b/b.min.js")?
+        assert !picomatch_compile("\\b/*.js", opts).is_match("b/b.min.js")?
+        assert !picomatch_compile("\\b/**", opts).is_match("b/lib/x.js")?
+        assert picomatch_compile("b/*", opts).is_match("b/b.min.js")?
+        assert picomatch_compile("a\\b/x", opts).is_match("a/x")?
+        assert !picomatch_compile("a\\b/x", opts).is_match("ab/x")?
+        assert !picomatch_compile("\\B", opts).is_match("B")?
+        assert !picomatch_compile("\\c", opts).is_match("c")?
+        assert picomatch_compile("\\c", opts).is_match("\\c")?
+        assert picomatch_compile("\\a", opts).is_match("a")?
+        let bs_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        bs_bytes.push_byte(8u8)
+        let bs_str: str = bs_bytes.to_str() catch { std.Malformed { .. } => "" }
+        assert picomatch_compile("[\\b]", opts).is_match(bs_str)?
+        assert !picomatch_compile("[\\b]", opts).is_match("b")?
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-esc-test")?
+        let res: Option<()> = try {
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all(std.path.join(root, "b/lib"))?
+            std.sys.write_text(std.path.join(root, "b/b.min.js"), "min")?
+            std.sys.write_text(std.path.join(root, "b/lib/x.js"), "lib")?
+
+            let dopt1: DiscoverOptions = DiscoverOptions {
+                output_rel: ""
+                use_gitignore: false
+                use_dot_ignore: false
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: ["\\b/*"]
+                include_empty_directories: false
+            }
+            let r1: DiscoverResult = discover_with_options(root, dopt1, false)?
+            assert r1.files.len() == 2u64
+
+            let dopt2: DiscoverOptions = DiscoverOptions {
+                output_rel: ""
+                use_gitignore: false
+                use_dot_ignore: false
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: ["\\b/*.js"]
+                include_empty_directories: false
+            }
+            let r2: DiscoverResult = discover_with_options(root, dopt2, false)?
+            assert r2.files.len() == 2u64
+
+            let dopt3: DiscoverOptions = DiscoverOptions {
+                output_rel: ""
+                use_gitignore: false
+                use_dot_ignore: false
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: ["b/*"]
+                include_empty_directories: false
+            }
+            let r3: DiscoverResult = discover_with_options(root, dopt3, false)?
+            assert r3.files.len() == 1u64
+            assert r3.files[0] == "b/lib/x.js"
+            ()
+        }
+        tmp.close()?
+        assert res is .Some(())
+    }
+}
+
+test "rx depth, ReDoS memoization, {0} group, and brace expansion limits" {
+    // 1. Deep plain parens: 200 and 10,000 levels both compile and match normally without crashing.
+    let o200: std.bytes.Bytes = std.bytes.Bytes.with_capacity(410u64)
+    for _ in 0u64..200u64 { o200.push_byte('(') }
+    o200.push_byte('a')
+    for _ in 0u64..200u64 { o200.push_byte(')') }
+    let p200: str = o200.to_str() catch { std.Malformed { .. } => "" }
+    let rx200: Rx = rx_compile(p200, false)
+    assert !rx200.too_deep
+    assert rx_test_checked(rx200, "a") == 1u8
+    assert rx_test_checked(rx200, "b") == 0u8
+
+    let o10k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20010u64)
+    for _ in 0u64..10000u64 { o10k.push_byte('(') }
+    o10k.push_byte('a')
+    for _ in 0u64..10000u64 { o10k.push_byte(')') }
+    let p10k: str = o10k.to_str() catch { std.Malformed { .. } => "" }
+    let rx10k: Rx = rx_compile(p10k, false)
+    assert !rx10k.too_deep
+    assert rx_test_checked(rx10k, "a") == 1u8
+    assert rx_test_checked(rx10k, "b") == 0u8
+
+    // Real deep alternation nesting (> 512) still flags too_deep cleanly without crashing.
+    let oa600: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2500u64)
+    for _ in 0u64..600u64 { oa600.push_str("(?:x|") }
+    oa600.push_byte('a')
+    for _ in 0u64..600u64 { oa600.push_byte(')') }
+    let pa600: str = oa600.to_str() catch { std.Malformed { .. } => "" }
+    let rxa600: Rx = rx_compile(pa600, false)
+    assert rxa600.too_deep
+    assert rx_test_checked(rxa600, "a") == 2u8
+
+    // 2. ReDoS pattern `(a+)+b` + `|z`*40 on 15 nested 200-char `a` folders completes linearly.
+    let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(120u64)
+    rb.push_str("(a+)+b")
+    for _ in 0u64..40u64 { rb.push_str("|z") }
+    let redos_pat: str = rb.to_str() catch { std.Malformed { .. } => "" }
+    let rx_r: Rx = rx_compile(redos_pat, false)
+    let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3400u64)
+    for _ in 0u64..15u64 {
+        for _ in 0u64..200u64 { pb.push_byte('a') }
+        pb.push_byte('/')
+    }
+    for _ in 0u64..200u64 { pb.push_byte('a') }
+    pb.push_byte('X')
+    let long_p: str = pb.to_str() catch { std.Malformed { .. } => "" }
+    assert rx_test_checked(rx_r, long_p) == 0u8
+
+    // 3. `{0}` on a group matches empty string; huge quantifiers don't overflow.
+    let rx_z: Rx = rx_compile("^(?:abc){0}x$", false)
+    assert rx_test_checked(rx_z, "x") == 1u8
+    assert rx_test_checked(rx_z, "abcx") == 0u8
+    let rx_ov: Rx = rx_compile("^a{999999999999999999999}$", false)
+    assert rx_test_checked(rx_ov, "a") == 0u8
+
+    // 4. Brace expansion limit: 16 repeats (65,536) allowed; 20 repeats (> 131,072) rejected.
+    let b16: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
+    for _ in 0u64..16u64 { b16.push_str("{a,b}") }
+    let s16: str = b16.to_str() catch { std.Malformed { .. } => "" }
+    assert !brace_expansion_exceeds_limit(s16, 131072u64)
+    let b20: std.bytes.Bytes = std.bytes.Bytes.with_capacity(120u64)
+    for _ in 0u64..20u64 { b20.push_str("{a,b}") }
+    let s20: str = b20.to_str() catch { std.Malformed { .. } => "" }
+    assert brace_expansion_exceeds_limit(s20, 131072u64)
+
+    // 5. Nested brace expansion limit: {x,{a,b}*10} allowed (1025); {x,{a,b}*20} rejected (> 131,072).
+    let nb10: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    nb10.push_str("{x,")
+    for _ in 0u64..10u64 { nb10.push_str("{a,b}") }
+    nb10.push_byte('}')
+    let ns10: str = nb10.to_str() catch { std.Malformed { .. } => "" }
+    assert !brace_expansion_exceeds_limit(ns10, 131072u64)
+    let exp10: Vec<str> = expand_brace_expansion(ns10)?
+    assert exp10.len() == 1025u64
+
+    let nb20: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    nb20.push_str("{x,")
+    for _ in 0u64..20u64 { nb20.push_str("{a,b}") }
+    nb20.push_byte('}')
+    let ns20: str = nb20.to_str() catch { std.Malformed { .. } => "" }
+    assert brace_expansion_exceeds_limit(ns20, 131072u64)
+    let hit_brace_err: bool = false
+    let _ = expand_brace_expansion(ns20) catch { RxLimitError { .. } => { hit_brace_err = true; let ev: Vec<str> = []; ev } }
+    assert hit_brace_err
+
+    // 6. 260 nested braces without commas must not fail or exceed limit.
+    let bc260: std.bytes.Bytes = std.bytes.Bytes.with_capacity(530u64)
+    for _ in 0u64..260u64 { bc260.push_byte('{') }
+    bc260.push_byte('a')
+    for _ in 0u64..260u64 { bc260.push_byte('}') }
+    let s260: str = bc260.to_str() catch { std.Malformed { .. } => "" }
+    assert !brace_expansion_exceeds_limit(s260, 131072u64)
+    assert expand_brace_expansion(s260)?.len() == 1u64
+
+    // 7. rx_strip_redundant_parens must never merge incomplete escapes (\x, \u, \c, \0, {n) with group text.
+    let x64b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u64..64u64 { x64b.push_byte('x') }
+    let x64: str = x64b.to_str() catch { std.Malformed { .. } => "" }
+    let p_esc: str = "${x64}\\x@(41)"
+    let m_esc: PicoMatcher = picomatch_compile(p_esc, PicoOptions.default_fg())
+    assert m_esc.is_match("${x64}x41")?
+    assert !m_esc.is_match("${x64}A")?
+
+    // 20,000 random patterns containing escapes: forced paren stripping must always match unstripped.
+    let toks: [str; 16] = [
+        "\\x", "\\x4", "\\u", "\\u00", "\\u004", "\\c", "\\0", "\\1",
+        "\\\\", "{2", "{1,", "a", "41", "A", "0", "1",
+    ]
+    let inputs: [str; 6] = ["x41", "A", "aA", "01", "x4A", "\\x41"]
+    let st: u64 = 0x123456789abcdef1u64
+    for _ in 0u64..20000u64 {
+        let pb2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        for _ in 0u64..3u64 {
+            st = st ^ (st << 13u64); st = st ^ (st >> 7u64); st = st ^ (st << 17u64)
+            let t1: str = toks[(st >> 32u64) % 16u64]
+            st = st ^ (st << 13u64); st = st ^ (st >> 7u64); st = st ^ (st << 17u64)
+            let t2: str = toks[(st >> 32u64) % 16u64]
+            let wrap: u64 = (st >> 16u64) % 3u64
+            pb2.push_str(t1)
+            if wrap == 0u64 {
+                pb2.push_byte('(')
+                pb2.push_str(t2)
+                pb2.push_byte(')')
+            } else if wrap == 1u64 {
+                pb2.push_str("(?:")
+                pb2.push_str(t2)
+                pb2.push_byte(')')
+            } else {
+                pb2.push_str("((")
+                pb2.push_str(t2)
+                pb2.push_str("))")
+            }
+        }
+        let raw_p: str = pb2.to_str() catch { std.Malformed { .. } => "" }
+        let stripped_p: str = rx_strip_redundant_parens_impl(raw_p, false)
+        let rx_raw: Rx = rx_compile(raw_p, false)
+        let rx_str: Rx = rx_compile(stripped_p, false)
+        for inp in inputs {
+            assert rx_test_checked(rx_raw, inp) == rx_test_checked(rx_str, inp)
+        }
+    }
+}
+
+test "parallel and sequential discovery match on special dirs, symlinks, and random trees" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Exact replay: d0..d3/s0..s2 + flow-typed/types.js + d0/flow-typed/types.js + d1/coverage/types.js
+        let tmp1: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-par-replay")?
+        let root1: str = tmp1.path()
+        let res1: Option<()> = try {
+            for d in 0u64..4u64 {
+                for s in 0u64..3u64 {
+                    let p: str = std.path.join(root1, "d${d}/s${s}")
+                    std.sys.Fs.make_dir_all(p)?
+                    std.sys.write_text(std.path.join(p, "f.js"), "x")?
+                }
+            }
+            std.sys.Fs.make_dir_all(std.path.join(root1, "flow-typed"))?
+            std.sys.write_text(std.path.join(root1, "flow-typed/types.js"), "t")?
+            std.sys.Fs.make_dir_all(std.path.join(root1, "d0/flow-typed"))?
+            std.sys.write_text(std.path.join(root1, "d0/flow-typed/types.js"), "t")?
+            std.sys.Fs.make_dir_all(std.path.join(root1, "d1/coverage"))?
+            std.sys.write_text(std.path.join(root1, "d1/coverage/types.js"), "t")?
+            std.sys.Fs.make_dir_all(std.path.join(root1, "node_modules/pkg"))?
+            std.sys.write_text(std.path.join(root1, "node_modules/pkg/index.js"), "n")?
+            std.sys.Fs.make_dir_all(std.path.join(root1, ".git"))?
+            std.sys.write_text(std.path.join(root1, ".git/HEAD"), "ref")?
+
+            let opts_def: DiscoverOptions = DiscoverOptions {
+                output_rel: "repomix-output.xml"
+                use_gitignore: true
+                use_dot_ignore: true
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: []
+                include_empty_directories: false
+            }
+            let seq1: DiscoverResult = discover_sequential_only(root1, opts_def, false)?
+            let par1_opt: Option<DiscoverResult> = discover_parallel_forced(root1, opts_def)?
+            assert par1_opt is .Some(_)
+            let par1: DiscoverResult = match par1_opt { .Some(v) => v, .None => DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+            seq1.files.sort()
+            par1.files.sort()
+            assert seq1.files.len() == 15u64
+            assert seq1.files == par1.files
+
+            // With --no-default-patterns, node_modules and .git must also match identically
+            let opts_nodef: DiscoverOptions = DiscoverOptions {
+                output_rel: "repomix-output.xml"
+                use_gitignore: true
+                use_dot_ignore: true
+                use_default_patterns: false
+                include_patterns: []
+                ignore_custom_patterns: []
+                include_empty_directories: false
+            }
+            let seq_nd: DiscoverResult = discover_sequential_only(root1, opts_nodef, false)?
+            let par_nd_opt: Option<DiscoverResult> = discover_parallel_forced(root1, opts_nodef)?
+            assert par_nd_opt is .Some(_)
+            let par_nd: DiscoverResult = match par_nd_opt { .Some(v) => v, .None => DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+            seq_nd.files.sort()
+            par_nd.files.sort()
+            assert seq_nd.files.len() == 17u64
+            assert seq_nd.files == par_nd.files
+            ()
+        }
+        tmp1.close()?
+        assert res1 is .Some(())
+
+        // 2. Seeded random trees with special dirs, nested ignore files, symlinks, and empty dirs
+        let dir_names: [str; 12] = [
+            "node_modules", "flow-typed", "coverage", ".git",
+            "dist", "build", "vendor", "src", "lib", "d0", "d1", "empty_dir",
+        ]
+        let ig_rules: [str; 8] = [
+            "*.tmp", "!keep.tmp", "build/", "dist/", "sub/", "!sub/a.js", "*.log", "flow-typed/",
+        ]
+        let state: u64 = 0x9e3779b97f4a7c15u64
+        for trial in 0u64..16u64 {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodmix-par-rnd")?
+            let r: str = tmp.path()
+            let res: Option<()> = try {
+                // Create 8-10 top-level dirs + nested subdirs
+                for di in 0u64..10u64 {
+                    state = state ^ (state << 13u64); state = state ^ (state >> 7u64); state = state ^ (state << 17u64)
+                    let dname: str = dir_names[(state >> 32u64) % 12u64]
+                    let d1: str = std.path.join(r, dname)
+                    std.sys.Fs.make_dir_all(d1)?
+                    if dname == "empty_dir" { continue }
+                    state = state ^ (state << 13u64); state = state ^ (state >> 7u64); state = state ^ (state << 17u64)
+                    let sname: str = dir_names[(state >> 32u64) % 12u64]
+                    let d2: str = std.path.join(d1, sname)
+                    std.sys.Fs.make_dir_all(d2)?
+                    if sname != "empty_dir" {
+                        std.sys.write_text(std.path.join(d2, "a.js"), "js")?
+                        std.sys.write_text(std.path.join(d2, "keep.tmp"), "tmp")?
+                        std.sys.write_text(std.path.join(d2, "drop.tmp"), "tmp")?
+                    }
+                    if (di % 3u64) == 0u64 {
+                        state = state ^ (state << 13u64); state = state ^ (state >> 7u64); state = state ^ (state << 17u64)
+                        let r1: str = ig_rules[(state >> 32u64) % 8u64]
+                        let r2: str = ig_rules[((state >> 16u64) % 8u64)]
+                        let ig_name: str = if (di % 2u64) == 0u64 { ".gitignore" } else { ".ignore" }
+                        std.sys.write_text(std.path.join(d1, ig_name), "${r1}\n${r2}\n")?
+                    }
+                }
+                // Root ignore files + symlink
+                let root_r1: str = ig_rules[trial % 8u64]
+                let root_r2: str = ig_rules[(trial + 3u64) % 8u64]
+                std.sys.write_text(std.path.join(r, ".gitignore"), "${root_r1}\n${root_r2}\n")?
+                std.sys.write_text(std.path.join(r, ".repomixignore"), "*.log\n")?
+                std.sys.write_text(std.path.join(r, "root.js"), "r")?
+                let ln_cmd: std.sys.Command = std.sys.command("ln")
+                std.sys.arg(mut ln_cmd, "-s")
+                std.sys.arg(mut ln_cmd, "root.js")
+                std.sys.arg(mut ln_cmd, std.path.join(r, "link.js"))
+                let _: Option<std.sys.Output> = try std.sys.Process.run(ln_cmd)
+
+                let opts: DiscoverOptions = DiscoverOptions {
+                    output_rel: "repomix-output.xml"
+                    use_gitignore: (trial % 4u64) != 3u64
+                    use_dot_ignore: true
+                    use_default_patterns: (trial % 2u64) == 0u64
+                    include_patterns: []
+                    ignore_custom_patterns: []
+                    include_empty_directories: false
+                }
+                let seq: DiscoverResult = discover_sequential_only(r, opts, false)?
+                let par_opt: Option<DiscoverResult> = discover_parallel_forced(r, opts)?
+                assert par_opt is .Some(_)
+                let par: DiscoverResult = match par_opt { .Some(v) => v, .None => DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+                seq.files.sort()
+                par.files.sort()
+                assert seq.files == par.files
+                ()
+            }
+            tmp.close()?
+            assert res is .Some(())
+        }
+    }
+}
+
+test "rx limit errors propagate in sequential, parallel, and nested extglob matching" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-rx-limit")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            std.sys.write_text(std.path.join(r, "a.txt"), "hello")?
+            // Build !( * 17 + z + ) * 17 -> must match a.txt (packs 0 files, matching Repomix)
+            let p17b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            for _ in 0u64..17u64 { p17b.push_str("!(") }
+            p17b.push_byte('z')
+            for _ in 0u64..17u64 { p17b.push_byte(')') }
+            let p17: str = p17b.to_str() catch { std.Malformed { .. } => "" }
+            let o17: DiscoverOptions = DiscoverOptions {
+                output_rel: ""
+                use_gitignore: false
+                use_dot_ignore: false
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: [p17]
+                include_empty_directories: false
+            }
+            let d17: DiscoverResult = discover_sequential_only(r, o17, false)?
+            assert d17.files.len() == 0u64
+
+            // Build !( * 260 + z + ) * 260 -> exceeds RX_MAX_LOOKAHEAD_DEPTH (256), must fail with RxLimitError
+            let p260b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(900u64)
+            for _ in 0u64..260u64 { p260b.push_str("!(") }
+            p260b.push_byte('z')
+            for _ in 0u64..260u64 { p260b.push_byte(')') }
+            let p260: str = p260b.to_str() catch { std.Malformed { .. } => "" }
+            let o260: DiscoverOptions = DiscoverOptions {
+                output_rel: ""
+                use_gitignore: false
+                use_dot_ignore: false
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: [p260.clone()]
+                include_empty_directories: false
+            }
+            let hit_seq: bool = false
+            let _ = discover_sequential_only(r, o260, false) catch {
+                RxLimitError { .. } => { hit_seq = true; DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+                std.sys.IoError { .. } => { DiscoverResult { files: [], all_repo_files: [], empty_dirs: [], all_dirs: [] } }
+            }
+            assert hit_seq
+
+            // Also verify parallel worker propagates RxLimitError
+            std.sys.Fs.make_dir_all(std.path.join(r, "d0/s0"))?
+            std.sys.write_text(std.path.join(r, "d0/s0/f.txt"), "x")?
+            let o260p: DiscoverOptions = DiscoverOptions {
+                output_rel: ""
+                use_gitignore: false
+                use_dot_ignore: false
+                use_default_patterns: true
+                include_patterns: []
+                ignore_custom_patterns: [p260]
+                include_empty_directories: false
+            }
+            let hit_par: bool = false
+            let _ = discover_parallel_forced(r, o260p) catch {
+                RxLimitError { .. } => { hit_par = true; .None }
+                std.sys.IoError { .. } => { .None }
+            }
+            assert hit_par
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}
+
+test "leading ./ in --ignore and --include matches Repomix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-dot-slash")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.join(r, "a"))?
+            std.sys.Fs.make_dir_all(std.path.join(r, "b"))?
+            std.sys.Fs.make_dir_all(std.path.join(r, "c"))?
+            std.sys.write_text(std.path.join(r, "a/x.js"), "1")?
+            std.sys.write_text(std.path.join(r, "b/y.js"), "2")?
+            std.sys.write_text(std.path.join(r, "c/z.js"), "3")?
+            std.sys.write_text(std.path.join(r, "Makefile"), "4")?
+            std.sys.write_text(std.path.join(r, "a.txt"), "5")?
+
+            // --ignore ./** ignores everything including dotless Makefile
+            let o1: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: [], ignore_custom_patterns: ["./**"],
+                include_empty_directories: false,
+            }
+            assert discover_with_options(r, o1, false)?.files.len() == 0u64
+
+            // --ignore ./{a,b} ignores a/ and b/
+            let o2: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: [], ignore_custom_patterns: ["./{a,b}"],
+                include_empty_directories: false,
+            }
+            let r2: DiscoverResult = discover_with_options(r, o2, false)?
+            r2.files.sort()
+            assert r2.files.len() == 3u64
+            assert r2.files[0] == "Makefile"
+            assert r2.files[1] == "a.txt"
+            assert r2.files[2] == "c/z.js"
+
+            // --ignore ./* ignores top-level files (Makefile, a.txt), keeps subdirs
+            let o3: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: [], ignore_custom_patterns: ["./*"],
+                include_empty_directories: false,
+            }
+            let r3: DiscoverResult = discover_with_options(r, o3, false)?
+            r3.files.sort()
+            assert r3.files.len() == 3u64
+            assert r3.files[0] == "a/x.js"
+            assert r3.files[1] == "b/y.js"
+            assert r3.files[2] == "c/z.js"
+
+            // --include ./** includes everything including Makefile
+            let o4: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./**"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            assert discover_with_options(r, o4, false)?.files.len() == 5u64
+
+            // --include ./* includes only top-level files (Makefile, a.txt)
+            let o5: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./*"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r5: DiscoverResult = discover_with_options(r, o5, false)?
+            r5.files.sort()
+            assert r5.files.len() == 2u64
+            assert r5.files[0] == "Makefile"
+            assert r5.files[1] == "a.txt"
+
+            // --include ./{a,b} matches 0 files (a and b are dirs)
+            let o6: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./{a,b}"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            assert discover_with_options(r, o6, false)?.files.len() == 0u64
+
+            // --include ./a/** preserves leading ./ (matching fast-glob task base)
+            let o7: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./a/**"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r7: DiscoverResult = discover_with_options(r, o7, false)?
+            assert r7.files.len() == 1u64
+            assert r7.files[0] == "./a/x.js"
+
+            // --include ./a/**,a/** keeps first task base (./a/x.js) with no duplicates
+            let o8: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./a/**", "a/**"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r8: DiscoverResult = discover_with_options(r, o8, false)?
+            assert r8.files.len() == 1u64
+            assert r8.files[0] == "./a/x.js"
+
+            // --include ./a/**,*.txt merges into root '.' task -> drops ./
+            let o9: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./a/**", "*.txt"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r9: DiscoverResult = discover_with_options(r, o9, false)?
+            r9.files.sort()
+            assert r9.files.len() == 2u64
+            assert r9.files[0] == "a.txt"
+            assert r9.files[1] == "a/x.js"
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}
+
+test "include-empty-directories matches Repomix readdir non-dot check" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-empty-dir")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.join(r, "y/node_modules"))?
+            std.sys.Fs.make_dir_all(std.path.join(r, "dotonly"))?
+            std.sys.write_text(std.path.join(r, "dotonly/.gitkeep"), "")?
+            std.sys.Fs.make_dir_all(std.path.join(r, "truly_empty"))?
+            std.sys.Fs.make_dir_all(std.path.join(r, "ignored_only"))?
+            std.sys.write_text(std.path.join(r, ".gitignore"), "*.log\n")?
+            std.sys.write_text(std.path.join(r, "ignored_only/debug.log"), "x")?
+
+            let opts: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: true, use_dot_ignore: true,
+                use_default_patterns: true, include_patterns: [], ignore_custom_patterns: [],
+                include_empty_directories: true,
+            }
+            let res: DiscoverResult = discover_with_options(r, opts, false)?
+            res.empty_dirs.sort()
+            // y/ has node_modules (non-dot) -> NOT empty
+            // ignored_only/ has debug.log (non-dot) -> NOT empty
+            // dotonly/ has only .gitkeep (dot) -> empty
+            // truly_empty/ has nothing -> empty
+            assert res.empty_dirs.len() == 2u64
+            assert res.empty_dirs[0] == "dotonly"
+            assert res.empty_dirs[1] == "truly_empty"
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}
+
+test "trailing-slash static file include filters against cand path with slash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-tslash")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.join(r, "lib"))?
+            std.sys.write_text(std.path.join(r, "b"), "file b\n")?
+            std.sys.write_text(std.path.join(r, "lib/x.js"), "x\n")?
+            std.sys.write_text(std.path.join(r, "lib/b"), "lib b\n")?
+            std.sys.write_text(std.path.join(r, ".ignore"), "b*/**\n")?
+
+            // .ignore has b*/**: b/ is ignored (globby tests "b/"), lib/x.js kept
+            let o1: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: true,
+                use_default_patterns: true, include_patterns: ["lib/", "b/"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r1: DiscoverResult = discover_with_options(r, o1, false)?
+            r1.files.sort()
+            assert r1.files.len() == 2u64
+            assert r1.files[0] == "lib/b"
+            assert r1.files[1] == "lib/x.js"
+
+            // Without .ignore: --ignore b/ normalizes to "b", which does NOT ignore "b/"
+            let o2: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["b/"], ignore_custom_patterns: ["b/"],
+                include_empty_directories: false,
+            }
+            let r2: DiscoverResult = discover_with_options(r, o2, false)?
+            assert r2.files.len() == 1u64
+            assert r2.files[0] == "b/"
+
+            // --ignore b*/** DOES ignore "b/"
+            let o3: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["b/"], ignore_custom_patterns: ["b*/**"],
+                include_empty_directories: false,
+            }
+            let r3: DiscoverResult = discover_with_options(r, o3, false)?
+            assert r3.files.len() == 0u64
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}
+
+test "root ./ static include patterns preserve leading ./ like Repomix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-dot-root")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.join(r, "lib"))?
+            std.sys.write_text(std.path.join(r, "a.txt"), "a\n")?
+            std.sys.write_text(std.path.join(r, "b.txt"), "b\n")?
+            std.sys.write_text(std.path.join(r, ".env.example"), "K=V\n")?
+            std.sys.write_text(std.path.join(r, "lib/x.js"), "x\n")?
+
+            let o1: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./a.txt"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r1: DiscoverResult = discover_with_options(r, o1, false)?
+            assert r1.files.len() == 1u64
+            assert r1.files[0] == "./a.txt"
+
+            let o2: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./a.txt", "b.txt"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r2: DiscoverResult = discover_with_options(r, o2, false)?
+            r2.files.sort()
+            assert r2.files.len() == 2u64
+            assert r2.files[0] == "./a.txt"
+            assert r2.files[1] == "b.txt"
+
+            let o3: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./a.txt", "./lib/**"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r3: DiscoverResult = discover_with_options(r, o3, false)?
+            r3.files.sort()
+            assert r3.files.len() == 2u64
+            assert r3.files[0] == "./a.txt"
+            assert r3.files[1] == "./lib/x.js"
+
+            let o4: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: false, use_dot_ignore: false,
+                use_default_patterns: true, include_patterns: ["./.env.example"], ignore_custom_patterns: [],
+                include_empty_directories: false,
+            }
+            let r4: DiscoverResult = discover_with_options(r, o4, false)?
+            assert r4.files.len() == 1u64
+            assert r4.files[0] == "./.env.example"
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}
+
+test "include_pattern_escapes_root rejects outside patterns and allows inside ones" {
+    assert include_pattern_escapes_root("../**")?
+    assert include_pattern_escapes_root("./../out/**")?
+    assert include_pattern_escapes_root("src/../../out/*")?
+    assert include_pattern_escapes_root("**/../out/**")?
+    assert include_pattern_escapes_root("{lib,../out}/**")?
+    assert include_pattern_escapes_root("../proj/a.txt")?
+    assert include_pattern_escapes_root("..")?
+    assert include_pattern_escapes_root("/etc/hostname")?
+    assert include_pattern_escapes_root("/src/**")?
+    assert include_pattern_escapes_root("{/etc,src}/**")?
+    assert include_pattern_escapes_root("/**")?
+    assert !include_pattern_escapes_root("lib/../lib/**")?
+    assert !include_pattern_escapes_root("a/b/..")?
+    assert !include_pattern_escapes_root("./a.txt")?
+    assert !include_pattern_escapes_root("**/*.js")?
+}
+
+test "include-empty-directories excludes dynamic include base directory itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bm-empty-inc")?
+        let r: str = tmp.path()
+        let setup: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.join(r, "lib/.hid"))?
+            std.sys.write_text(std.path.join(r, "lib/.hid/a.log"), "x\n")?
+            std.sys.Fs.make_dir_all(std.path.join(r, "a/lib"))?
+
+            // --include lib (expands to lib/**): base dir `lib` itself is not returned
+            let o1: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: true, use_dot_ignore: true,
+                use_default_patterns: true, include_patterns: ["lib"], ignore_custom_patterns: [],
+                include_empty_directories: true,
+            }
+            let r1: DiscoverResult = discover_with_options(r, o1, false)?
+            assert r1.empty_dirs.len() == 0u64
+
+            // --include lib/**: same
+            let o2: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: true, use_dot_ignore: true,
+                use_default_patterns: true, include_patterns: ["lib/**"], ignore_custom_patterns: [],
+                include_empty_directories: true,
+            }
+            let r2: DiscoverResult = discover_with_options(r, o2, false)?
+            assert r2.empty_dirs.len() == 0u64
+
+            // --include {a,lib}/**: a/lib is strictly inside task base `a`, while `lib` is a base itself
+            let o3: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: true, use_dot_ignore: true,
+                use_default_patterns: true, include_patterns: ["{a,lib}/**"], ignore_custom_patterns: [],
+                include_empty_directories: true,
+            }
+            let r3: DiscoverResult = discover_with_options(r, o3, false)?
+            assert r3.empty_dirs.len() == 1u64
+            assert r3.empty_dirs[0] == "a/lib"
+
+            // --include **/lib/**: root task base `.` -> both `a/lib` and `lib` are returned
+            let o4: DiscoverOptions = DiscoverOptions {
+                output_rel: "", use_gitignore: true, use_dot_ignore: true,
+                use_default_patterns: true, include_patterns: ["**/lib/**"], ignore_custom_patterns: [],
+                include_empty_directories: true,
+            }
+            let r4: DiscoverResult = discover_with_options(r, o4, false)?
+            r4.empty_dirs.sort()
+            assert r4.empty_dirs.len() == 2u64
+            assert r4.empty_dirs[0] == "a/lib"
+            assert r4.empty_dirs[1] == "lib"
+            ()
+        }
+        tmp.close()?
+        assert setup is .Some(())
+    }
+}

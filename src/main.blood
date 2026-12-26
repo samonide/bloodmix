@@ -1,0 +1,952 @@
+/// CLI entrypoint for `bloodmix` (Stage 2):
+/// High-performance Blood port of Repomix 1.19.0 with built-in secretlint check,
+/// embedded BPE vocabularies, non-UTF-8 decoding, all 4 output styles, config files, and remote cloning.
+namespace bloodmix
+
+priv struct DiscoveredItem {
+    pub full_path: str
+    pub display_path: str
+    pub git_rel_path: str
+}
+
+priv fn ms_str(ns: u64) -> str {
+    let whole: u64 = ns / 1_000_000u64
+    let frac: u64 = (ns % 1_000_000u64) / 100_000u64
+    "${whole}.${frac}ms"
+}
+
+priv fn finish_decoded_file(
+    display_path: str,
+    decoded_utf8: [u8],
+    cfg: Config,
+    tok: pulse.Tokenizer,
+    mut scratch: pulse.Scratch,
+    mut tok_buf: Vec<u32>,
+    mut rec: FileRecord,
+) {
+    // 1. Security check runs on decoded raw content BEFORE transforms/trim (matching Repomix)
+    if cfg.enable_security_check {
+        match scan_secrets(display_path, decoded_utf8) {
+            .Clean => {}
+            .Suspicious(findings) => {
+                rec.skipped = true
+                rec.suspicious_issues = findings.len()
+                return
+            }
+            .ScanError(reason) => {
+                rec.skipped = true
+                rec.scan_error = reason
+                return
+            }
+        }
+    }
+
+    // 2. Apply content transforms in exact Repomix order:
+    //    removeComments -> truncateBase64 -> removeEmptyLines -> trim -> showLineNumbers
+    let has_transform: bool = cfg.remove_comments || cfg.truncate_base64 || cfg.remove_empty_lines || cfg.show_line_numbers
+    if !has_transform {
+        let (ts, te) = bom_strip_and_trim_bounds(decoded_utf8)
+        let trimmed: [u8] = decoded_utf8[ts..te]
+        let tlen: u64 = trimmed.len
+        if tlen == 0u64 {
+            rec.empty_content = true
+            rec.tokens = 0u64
+            rec.utf16_chars = 0u64
+            rec.content = []
+            return
+        }
+        tok_buf.clear()
+        tok.encode_ordinary_into(trimmed, mut scratch, mut tok_buf)
+        rec.tokens = tok_buf.len()
+        rec.utf16_chars = utf16_len(trimmed)
+        let kept: Vec<u8> = Vec.with_capacity<u8>(tlen)
+        kept.push_bytes(trimmed)
+        rec.content = move kept
+        return
+    }
+
+    let cur: Vec<u8> = if cfg.remove_comments && has_file_manipulator(display_path) {
+        remove_comments_for_path(display_path, decoded_utf8)
+    } else {
+        let c: Vec<u8> = Vec.with_capacity<u8>(decoded_utf8.len)
+        c.push_bytes(decoded_utf8)
+        move c
+    }
+    if cfg.truncate_base64 {
+        cur = truncate_base64_content(cur.view_of())
+    }
+    if cfg.remove_empty_lines && has_file_manipulator(display_path) {
+        cur = remove_empty_lines_bytes(cur.view_of())
+    }
+    let (ts, te) = bom_strip_and_trim_bounds(cur.view_of())
+    let trimmed_vec: Vec<u8> = Vec.with_capacity<u8>(te - ts)
+    trimmed_vec.push_bytes(cur.view_of()[ts..te])
+    let final_vec: Vec<u8> = if cfg.show_line_numbers {
+        add_line_numbers_bytes(trimmed_vec.view_of())
+    } else {
+        move trimmed_vec
+    }
+    let fv: [u8] = final_vec.view_of()
+    if fv.len == 0u64 {
+        rec.empty_content = true
+        rec.tokens = 0u64
+        rec.utf16_chars = 0u64
+        rec.content = []
+        return
+    }
+    tok_buf.clear()
+    tok.encode_ordinary_into(fv, mut scratch, mut tok_buf)
+    rec.tokens = tok_buf.len()
+    rec.utf16_chars = utf16_len(fv)
+    rec.content = move final_vec
+}
+
+const NEEDS_DETECT_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv const READ_ERROR_SENTINEL: u64 = 0xfffffffffffffffeu64
+
+priv fn process_one_file(
+    full_path: str,
+    display_path: str,
+    exts: Set<str>,
+    cfg: Config,
+    tok: pulse.Tokenizer,
+    mut scratch: pulse.Scratch,
+    mut tok_buf: Vec<u32>,
+    mut rec: FileRecord,
+) needs { std.sys.Fs } {
+    rec.path = display_path.clone()
+    if is_binary_path(display_path, exts) {
+        rec.skipped = true
+        return
+    }
+    let raw: Vec<u8> = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => {
+            rec.skipped = true
+            rec.utf16_chars = READ_ERROR_SENTINEL
+            return
+        }
+    }
+    let raw_v: [u8] = raw.view_of()
+    if raw_v.len > cfg.max_file_size {
+        rec.skipped = true
+        return
+    }
+    match decode_fast_path(raw_v) {
+        .Utf8Slice(start) => {
+            let sliced: [u8] = raw_v[start..raw_v.len]
+            finish_decoded_file(display_path, sliced, cfg, tok, mut scratch, mut tok_buf, mut rec)
+        }
+        .NeedsDetect => {
+            rec.skipped = true
+            rec.utf16_chars = NEEDS_DETECT_SENTINEL
+        }
+        .Decoded(decoded) => {
+            finish_decoded_file(display_path, decoded.view_of(), cfg, tok, mut scratch, mut tok_buf, mut rec)
+        }
+        .BinaryContent => {
+            rec.skipped = true
+            rec.binary_content = true
+        }
+        .EncodingError => {
+            rec.skipped = true
+        }
+    }
+}
+
+/// Reads file paths from stdin (one per line, skipping blank lines and `#` comments).
+priv fn read_stdin_file_paths(cwd: str) -> Vec<str> needs { std.sys.Stdio } fails { ConfigError } {
+    if std.sys.Stdio.is_tty(0i32) {
+        fail ConfigError {
+            msg: "No data provided via stdin. Please pipe file paths when using --stdin."
+            exit_code: 1u8
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let got: u64 = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail ConfigError { msg: "Failed to read from stdin.", exit_code: 1u8 }
+        }
+        if got == 0u64 { break }
+    }
+    let text: str = buf.to_str() catch {
+        std.Malformed { .. } => fail ConfigError { msg: "Invalid UTF-8 in stdin file list.", exit_code: 1u8 }
+    }
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for raw_line in text.lines() {
+        let ln: str = raw_line.trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let abs: str = if ln.starts_with("/") {
+            std.path.normalize(ln)
+        } else {
+            std.path.normalize(std.path.join(cwd, ln))
+        }
+        if !seen.contains(abs) {
+            seen.insert(abs.clone())
+            paths.push(abs)
+        }
+    }
+    if paths.len() == 0u64 {
+        fail ConfigError { msg: "No valid file paths found in stdin input.", exit_code: 1u8 }
+    }
+    move paths
+}
+
+/// Copies `bytes` to system clipboard via `wl-copy` (Wayland) or `xclip`/`xsel` (X11).
+priv fn try_copy_clipboard(bytes: [u8]) -> bool needs { std.sys.Env, std.sys.Process } {
+    let is_wayland: bool = match std.sys.Env.var("WAYLAND_DISPLAY") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+    if is_wayland {
+        let cmd: std.sys.Command = std.sys.command("wl-copy")
+        if pipe_bytes_to_cmd(cmd, bytes) { return true }
+    }
+    let xclip: std.sys.Command = std.sys.command("xclip")
+    std.sys.arg(mut xclip, "-selection")
+    std.sys.arg(mut xclip, "clipboard")
+    if pipe_bytes_to_cmd(xclip, bytes) { return true }
+    let xsel: std.sys.Command = std.sys.command("xsel")
+    std.sys.arg(mut xsel, "--clipboard")
+    std.sys.arg(mut xsel, "--input")
+    pipe_bytes_to_cmd(xsel, bytes)
+}
+
+priv fn pipe_bytes_to_cmd(cmd: std.sys.Command, bytes: [u8]) -> bool needs { std.sys.Process } {
+    let child: std.sys.PipeChild = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let write_ok: bool = match try child.write_all(bytes) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+    child.close_stdin()
+    let out: Result<std.sys.Output, std.sys.IoError> = try child.close()
+    if !write_ok { return false }
+    match out {
+        .Ok(o) => match o.status {
+            std.sys.Exit.Code { code } => code == 0u8
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn join_display_label(label: str, rel: str) -> str {
+    let clean_lbl: str = label.trim()
+    while clean_lbl.starts_with("/") { clean_lbl = clean_lbl[1..clean_lbl.len()].clone() }
+    while clean_lbl.ends_with("/") { clean_lbl = clean_lbl[0..(clean_lbl.len() - 1u64)].clone() }
+    let clean_rel: str = rel.clone()
+    while clean_rel.starts_with("/") { clean_rel = clean_rel[1..clean_rel.len()].clone() }
+    if clean_lbl.is_empty() { return clean_rel }
+    if clean_rel.is_empty() { return clean_lbl }
+    "${clean_lbl}/${clean_rel}"
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let h: str = "Usage: bloodmix [options] [directories...]\n\nBlood port of Repomix 1.19.0 — fast single-binary repository packer.\n\nOptions:\n  -v, --version                       Show version and exit\n  -h, --help                          Show this help message\n  --verbose                           Enable debug timing output\n  --quiet                             Suppress summary console output\n  --stdout                            Write packed output to stdout\n  --stdin                             Read file paths from stdin\n  --copy                              Copy output to system clipboard\n  --token-count-tree [threshold]      Show file tree with token counts\n  --top-files-len <number>            Number of largest files in summary (default: 5)\n  -o, --output <file>                 Output file path (use '-' for stdout)\n  --style <type>                      xml, markdown, json, or plain (default: xml)\n  --output-file-path-style <style>    target-relative or cwd-relative\n  --parsable-style                    Escape XML/format for strict parsing\n  --output-show-line-numbers          Prefix each line with its line number\n  --no-file-summary                   Omit file summary section\n  --no-directory-structure            Omit directory structure section\n  --no-files                          Omit file contents\n  --remove-comments                   Strip code comments from supported languages\n  --remove-empty-lines                Remove blank lines from supported files\n  --truncate-base64                   Truncate long base64 data strings\n  --header-text <text>                Custom header text\n  --instruction-file-path <path>      Custom instruction file\n  --split-output <size>               Split output into numbered parts (e.g. 500kb, 2mb)\n  --include-empty-directories         Include empty folders in directory structure\n  --include-full-directory-structure  Show full repo tree when using --include\n  --no-git-sort-by-changes            Disable git change-frequency sorting\n  --include-diffs                     Include git working tree and staged diffs\n  --include-logs                      Include git commit history\n  --include-logs-count <count>        Commits to include (default: 50)\n  --include <patterns>                Comma-separated include globs\n  -i, --ignore <patterns>             Comma-separated ignore globs\n  --no-gitignore                      Ignore .gitignore files\n  --no-dot-ignore                     Ignore .ignore files\n  --no-default-patterns               Disable built-in default ignore list\n  --remote <url>                      Clone and pack a remote git repo\n  --remote-branch <name>              Branch, tag, or commit for --remote\n  -c, --config <path>                 Custom JSON/JSONC/JSON5 config file\n  --init                              Create repomix.config.json (with --global for global)\n  --no-security-check                 Disable secretlint security check\n  --token-count-encoding <enc>        o200k_base, cl100k_base, p50k_base, p50k_edit, r50k_base\n  --token-budget <number>             Fail non-zero if total tokens exceed N\n"
+    let _ = try std.sys.Stdio.write_out(h)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let t_start: u64 = std.perf.now_ns()
+    let args: Vec<str> = std.os.args()
+    let cwd: str = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+
+    let cfg: Config = resolve_cli_and_config(args.view_of(), cwd) catch {
+        ConfigError { msg, exit_code } => {
+            std.sys.Stdio.eprintln("bloodmix: $msg")
+            return exit_code
+        }
+    }
+    if cfg.show_help {
+        print_help()
+        return 0u8
+    }
+    if cfg.show_version {
+        let _ = try std.sys.Stdio.write_out("$REPOMIX_COMPAT_VERSION\n")
+        return 0u8
+    }
+    if cfg.init_mode {
+        let created: str = provide { NativeAssets } {
+            run_init_config(cwd, cfg.global_mode) catch {
+                ConfigError { msg, exit_code } => {
+                    std.sys.Stdio.eprintln("bloodmix: $msg")
+                    return exit_code
+                }
+            }
+        }
+        if !cfg.quiet {
+            let _ = try std.sys.Stdio.write_out("Created config file: $created\n")
+        }
+        return 0u8
+    }
+
+    let profile: bool = cfg.verbose || match std.sys.Env.var("BLOODMIX_PROFILE") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+
+    // Read instruction file if configured
+    let instruction_text: str = ""
+    if !cfg.instruction_file_path.is_empty() {
+        let instr_path: str = if cfg.instruction_file_path.starts_with("/") {
+            cfg.instruction_file_path.clone()
+        } else {
+            std.path.join(cwd, cfg.instruction_file_path)
+        }
+        instruction_text = std.sys.Fs.read_text(instr_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodmix: Instruction file not found at $instr_path")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodmix: Instruction file is not valid UTF-8: $instr_path")
+                return 1u8
+            }
+        }
+    }
+
+    // Handle --remote shallow clone into a temporary directory (cleaned up before return)
+    let remote_tmp_dir: str = ""
+    if !cfg.remote_url.is_empty() {
+        let spec: GitRemoteSpec = parse_remote_spec(cfg.remote_url, cfg.remote_branch) catch {
+            GitRemoteError { msg } => {
+                std.sys.Stdio.eprintln("bloodmix: $msg")
+                return 1u8
+            }
+        }
+        let pid: u32 = std.sys.Process.pid()
+        let ts_ns: u64 = std.perf.now_ns()
+        let base_tmp: str = match std.sys.Env.var("TMPDIR") {
+            .Some(v) => if !v.is_empty() { v } else { "/tmp" }
+            .None => "/tmp"
+        }
+        remote_tmp_dir = std.path.join(base_tmp, "bloodmix-remote-${pid}-${ts_ns}")
+        std.sys.Fs.make_dir_all(remote_tmp_dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodmix: failed to create temp directory for remote clone")
+                return 1u8
+            }
+        }
+        let resolved_spec: GitRemoteSpec = provide { NativeAssets } {
+            resolve_remote_spec_refs(spec) catch {
+                GitRemoteError { msg } => {
+                    std.sys.Fs.remove_tree(remote_tmp_dir) catch { std.sys.IoError { .. } => {} }
+                    std.sys.Stdio.eprintln("bloodmix: $msg")
+                    return 1u8
+                }
+            }
+        }
+        provide { NativeAssets } {
+            clone_remote_into(resolved_spec, remote_tmp_dir) catch {
+                GitRemoteError { msg } => {
+                    std.sys.Fs.remove_tree(remote_tmp_dir) catch { std.sys.IoError { .. } => {} }
+                    std.sys.Stdio.eprintln("bloodmix: $msg")
+                    return 1u8
+                }
+            }
+        }
+        let clone_target: str = resolve_remote_target_within_clone(remote_tmp_dir, resolved_spec.subpath) catch {
+            GitRemoteError { msg } => {
+                std.sys.Fs.remove_tree(remote_tmp_dir) catch { std.sys.IoError { .. } => {} }
+                std.sys.Stdio.eprintln("bloodmix: $msg")
+                return 1u8
+            }
+        }
+        cfg.target_dirs.clear()
+        cfg.target_dirs.push(clone_target)
+    }
+
+    let exit_code: u8 = provide { NativeAssets, std.tasks.PoolTasks } {
+        run_pack(cfg, cwd, instruction_text, profile, t_start)
+    }
+
+    if !remote_tmp_dir.is_empty() {
+        std.sys.Fs.remove_tree(remote_tmp_dir) catch { std.sys.IoError { .. } => {} }
+    }
+    exit_code
+}
+
+priv fn run_pack(
+    cfg: Config,
+    cwd: str,
+    instruction_text: str,
+    profile: bool,
+    t_start: u64,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeAssets, std.tasks.Tasks } {
+    // 1. Load embedded tokenizer vocabulary (encoding tables load lazily only on non-UTF-8 files)
+    let t_vocab0: u64 = std.perf.now_ns()
+    let tok: pulse.Tokenizer = load_embedded_tokenizer(cfg.encoding) catch {
+        AssetError { msg } => {
+            std.sys.Stdio.eprintln("bloodmix: $msg")
+            return 1u8
+        }
+    }
+    let t_vocab1: u64 = std.perf.now_ns()
+
+    // Validate user glob/ignore patterns against brace explosion.
+    // Plain `(` is an ordinary character / redundant group in globs; genuine regex nesting or
+    // step limits are enforced during compilation and matching via `RxLimitError`.
+    for p in cfg.ignore_custom_patterns {
+        if brace_expansion_exceeds_limit(p, 131072u64) {
+            std.sys.Stdio.eprintln("bloodmix: ignore pattern expands to too many brace alternatives (> 131,072)")
+            return 1u8
+        }
+    }
+    for p in cfg.include_patterns {
+        if brace_expansion_exceeds_limit(p, 131072u64) {
+            std.sys.Stdio.eprintln("bloodmix: include pattern expands to too many brace alternatives (> 131,072)")
+            return 1u8
+        }
+        let scope_err: Option<str> = include_pattern_scope_error(p) catch {
+            RxLimitError { msg } => {
+                std.sys.Stdio.eprintln("bloodmix: $msg")
+                return 1u8
+            }
+        }
+        if scope_err is .Some(msg) {
+            std.sys.Stdio.eprintln("bloodmix: $msg")
+            return 1u8
+        }
+    }
+
+    // 2. Discover files (either --stdin or directory walk across target_dirs)
+    let t_disc0: u64 = std.perf.now_ns()
+    let items: Vec<DiscoveredItem> = []
+    let tree_file_paths: Vec<str> = []
+    let tree_empty_dirs: Vec<str> = []
+    let multi_root_labels: Vec<str> = []
+    let multi_root_files: Vec<Vec<str>> = []
+    let multi_root_empty_dirs: Vec<Vec<str>> = []
+    let use_multi_root_tree: bool = false
+
+    if cfg.stdin_mode {
+        let stdin_paths: Vec<str> = read_stdin_file_paths(cwd) catch {
+            ConfigError { msg, exit_code } => {
+                std.sys.Stdio.eprintln("bloodmix: $msg")
+                return exit_code
+            }
+        }
+        let abs_root: str = std.sys.Fs.resolve(cfg.target_dirs[0]) catch { std.sys.IoError { .. } => cwd.clone() }
+        let out_abs: str = if cfg.stdout_mode {
+            ""
+        } else if cfg.output_file_path.starts_with("/") {
+            cfg.output_file_path.clone()
+        } else {
+            std.path.join(cwd, cfg.output_file_path)
+        }
+        let out_rel: str = compute_output_rel(abs_root, out_abs)
+        let ig_copy: Vec<str> = []
+        for p in cfg.ignore_custom_patterns { ig_copy.push(p.clone()) }
+        let stdin_opts: DiscoverOptions = DiscoverOptions {
+            output_rel: out_rel
+            use_gitignore: cfg.use_gitignore
+            use_dot_ignore: cfg.use_dot_ignore
+            use_default_patterns: cfg.use_default_patterns
+            include_patterns: []
+            ignore_custom_patterns: move ig_copy
+            include_empty_directories: false
+        }
+        let filtered_stdin: Vec<str> = filter_stdin_paths(abs_root, stdin_paths.view_of(), stdin_opts) catch {
+            RxLimitError { msg } => {
+                std.sys.Stdio.eprintln("bloodmix: $msg")
+                return 1u8
+            }
+        }
+        for abs_p in filtered_stdin {
+            let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(abs_p)
+            let ok_file: bool = match st {
+                .Ok(s) => s.kind is std.sys.FileKind.File
+                .Err(_) => false
+            }
+            if !ok_file { continue }
+            let disp: str = match cfg.file_path_style {
+                .CwdRelative => rel_path_posix(cwd, abs_p)
+                .TargetRelative => rel_path_posix(abs_root, abs_p)
+            }
+            items.push(DiscoveredItem { full_path: abs_p.clone(), display_path: disp.clone(), git_rel_path: disp.clone() })
+            tree_file_paths.push(disp)
+        }
+    } else {
+        let multi_root: bool = cfg.target_dirs.len() > 1u64
+        let root_labels: Vec<str> = if multi_root && (cfg.file_path_style is .TargetRelative) {
+            build_root_labels(cfg.target_dirs.view_of(), cwd)
+        } else {
+            []
+        }
+        let need_full_tree: bool = cfg.directory_structure
+            && cfg.include_full_directory_structure
+            && cfg.include_patterns.len() > 0u64
+        use_multi_root_tree = multi_root && (cfg.file_path_style is .TargetRelative) && !need_full_tree
+        if use_multi_root_tree {
+            for lbl in root_labels {
+                multi_root_labels.push(lbl.clone())
+                multi_root_files.push([])
+                multi_root_empty_dirs.push([])
+            }
+        }
+
+        for r_idx in 0u64..cfg.target_dirs.len() {
+            let rd: str = cfg.target_dirs[r_idx]
+            let abs_rd: str = std.sys.Fs.resolve(rd) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bloodmix: target directory not found: $rd")
+                    return 1u8
+                }
+            }
+            let st_rd: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(abs_rd)
+            let is_dir: bool = match st_rd {
+                .Ok(s) => s.kind is std.sys.FileKind.Dir
+                .Err(_) => false
+            }
+            if !is_dir {
+                std.sys.Stdio.eprintln("bloodmix: Target path is not a directory: $rd")
+                return 1u8
+            }
+            let out_abs: str = if cfg.stdout_mode {
+                ""
+            } else if cfg.output_file_path.starts_with("/") {
+                cfg.output_file_path.clone()
+            } else {
+                std.path.join(cwd, cfg.output_file_path)
+            }
+            let out_rel: str = compute_output_rel(abs_rd, out_abs)
+            let inc_copy: Vec<str> = []
+            for p in cfg.include_patterns { inc_copy.push(p.clone()) }
+            let ig_copy: Vec<str> = []
+            for p in cfg.ignore_custom_patterns { ig_copy.push(p.clone()) }
+            let d_opts: DiscoverOptions = DiscoverOptions {
+                output_rel: out_rel
+                use_gitignore: cfg.use_gitignore
+                use_dot_ignore: cfg.use_dot_ignore
+                use_default_patterns: cfg.use_default_patterns
+                include_patterns: move inc_copy
+                ignore_custom_patterns: move ig_copy
+                include_empty_directories: cfg.include_empty_directories
+            }
+            let dres: DiscoverResult = discover_with_options(rd, d_opts, need_full_tree) catch {
+                std.sys.IoError { path, kind } => {
+                    if kind is std.sys.IoKind.Denied {
+                        std.sys.Stdio.eprintln("bloodmix: Permission denied while scanning directory. Please check folder access permissions for your terminal app. path: $path")
+                    } else {
+                        std.sys.Stdio.eprintln("bloodmix: failed to scan directory: $rd")
+                    }
+                    return 1u8
+                }
+                RxLimitError { msg } => {
+                    std.sys.Stdio.eprintln("bloodmix: $msg")
+                    return 1u8
+                }
+            }
+            sort_repomix_paths(mut dres.files)
+            let use_label: bool = multi_root && (cfg.file_path_style is .TargetRelative)
+            let lbl: str = if use_label { root_labels[r_idx].clone() } else { "" }
+
+            for rel in dres.files {
+                let fs_rel: str = if rel.ends_with("/") && rel.len() > 1u64 {
+                    rel[0..(rel.len() - 1u64)].clone()
+                } else {
+                    rel.clone()
+                }
+                let full_p: str = std.path.join(rd, fs_rel)
+                let disp: str = match cfg.file_path_style {
+                    .CwdRelative => rel_path_posix(cwd, std.path.join(abs_rd, fs_rel))
+                    .TargetRelative => if use_label { join_display_label(lbl, rel) } else { rel.clone() }
+                }
+                items.push(DiscoveredItem { full_path: full_p, display_path: disp.clone(), git_rel_path: rel.clone() })
+                tree_file_paths.push(disp)
+                if use_multi_root_tree {
+                    multi_root_files[r_idx].push(rel.clone())
+                }
+            }
+            if need_full_tree {
+                let inc_set: Set<str> = Set.new()
+                for tp in tree_file_paths { inc_set.insert(tp.clone()) }
+                for rel in dres.all_repo_files {
+                    let disp: str = match cfg.file_path_style {
+                        .CwdRelative => rel_path_posix(cwd, std.path.join(abs_rd, rel))
+                        .TargetRelative => if use_label { join_display_label(lbl, rel) } else { rel.clone() }
+                    }
+                    if !inc_set.contains(disp) {
+                        inc_set.insert(disp.clone())
+                        tree_file_paths.push(disp)
+                    }
+                }
+                for d in dres.all_dirs {
+                    let disp_d: str = match cfg.file_path_style {
+                        .CwdRelative => rel_path_posix(cwd, std.path.join(abs_rd, d))
+                        .TargetRelative => if use_label { join_display_label(lbl, d) } else { d.clone() }
+                    }
+                    tree_empty_dirs.push(disp_d)
+                }
+            } else if cfg.include_empty_directories {
+                for d in dres.empty_dirs {
+                    let disp_d: str = match cfg.file_path_style {
+                        .CwdRelative => rel_path_posix(cwd, std.path.join(abs_rd, d))
+                        .TargetRelative => if use_label { join_display_label(lbl, d) } else { d.clone() }
+                    }
+                    tree_empty_dirs.push(disp_d)
+                    if use_multi_root_tree {
+                        multi_root_empty_dirs[r_idx].push(d.clone())
+                    }
+                }
+            }
+        }
+    }
+    let t_disc1: u64 = std.perf.now_ns()
+
+    // 3. Sort paths & render directory tree
+    sort_repomix_paths(mut tree_file_paths)
+    if cfg.stdin_mode {
+        items.sort_by { a, b => cmp_repomix_paths(a.display_path, b.display_path) }
+    }
+    let t_sort1: u64 = std.perf.now_ns()
+
+    let tree_bytes: std.bytes.Bytes = if cfg.directory_structure {
+        if use_multi_root_tree {
+            render_directory_tree_with_roots(multi_root_labels.view_of(), multi_root_files.view_of(), multi_root_empty_dirs.view_of())
+        } else {
+            render_directory_tree_with_dirs(tree_file_paths.view_of(), tree_empty_dirs.view_of())
+        }
+    } else {
+        std.bytes.Bytes.with_capacity(0u64)
+    }
+    let t_tree1: u64 = std.perf.now_ns()
+
+    // 4. Git change counts (when enabled), git diffs, and git logs
+    let git_counts: Map<str, u64> = if cfg.git_sort_by_changes {
+        fetch_git_change_counts(".", cfg.git_sort_max_commits)
+    } else {
+        Map.new()
+    }
+    let git_root: str = cfg.target_dirs[0]
+    let git_diffs: GitDiffResult = if cfg.git_include_diffs {
+        fetch_git_diffs(git_root)
+    } else {
+        GitDiffResult { work_tree: "", staged: "" }
+    }
+    let git_logs: GitLogResult = if cfg.git_include_logs {
+        fetch_git_logs(git_root, cfg.git_include_logs_count)
+    } else {
+        GitLogResult { raw_log: "", commits: [] }
+    }
+    // Security check on git diffs & logs when included (warns without excluding, matching Repomix)
+    let diff_wt_issues: u64 = 0u64
+    let diff_st_issues: u64 = 0u64
+    let log_issues: u64 = 0u64
+    if cfg.enable_security_check {
+        if !git_diffs.work_tree.is_empty() {
+            match scan_secrets("Working tree changes", git_diffs.work_tree) {
+                .Suspicious(f) => { diff_wt_issues = f.len() }
+                .ScanError(_) => { diff_wt_issues = 1u64 }
+                .Clean => {}
+            }
+        }
+        if !git_diffs.staged.is_empty() {
+            match scan_secrets("Staged changes", git_diffs.staged) {
+                .Suspicious(f) => { diff_st_issues = f.len() }
+                .ScanError(_) => { diff_st_issues = 1u64 }
+                .Clean => {}
+            }
+        }
+        if !git_logs.raw_log.is_empty() {
+            match scan_secrets("Git log history", git_logs.raw_log) {
+                .Suspicious(f) => { log_issues = f.len() }
+                .ScanError(_) => { log_issues = 1u64 }
+                .Clean => {}
+            }
+        }
+    }
+    let t_git1: u64 = std.perf.now_ns()
+
+    // 5. Parallel file read + decode + security check + transforms + token counting.
+    // Interleave indices across 64 buckets so contiguous large directories (e.g. translations/*.po)
+    // spread evenly across worker threads instead of landing in one chunk.
+    let n_items: u64 = items.len()
+    let n_buckets: u64 = if n_items < 64u64 { if n_items == 0u64 { 1u64 } else { n_items } } else { 64u64 }
+    let perm: Vec<u64> = Vec.with_capacity<u64>(n_items)
+    for b in 0u64..n_buckets {
+        let idx: u64 = b
+        while idx < n_items {
+            perm.push(idx)
+            idx += n_buckets
+        }
+    }
+    let records: Vec<FileRecord> = Vec.with_capacity<FileRecord>(n_items)
+    for k in 0u64..n_items {
+        let orig: u64 = perm[k]
+        let gc: u64 = git_counts.get_cloned_str(items[orig].display_path) ?? 0u64
+        records.push(FileRecord {
+            path: ""
+            content: []
+            orig_idx: orig
+            git_changes: gc
+            tokens: 0u64
+            utf16_chars: 0u64
+            skipped: false
+            binary_content: false
+            empty_content: false
+            suspicious_issues: 0u64
+            scan_error: ""
+        })
+    }
+
+    let exts: Set<str> = binary_ext_set()
+    let chunk_size: u64 = if n_items > 64u64 { (n_items + 63u64) / 64u64 } else { 1u64 }
+    let items_v: [DiscoveredItem] = items.view_of()
+    let perm_v: [u64] = perm.view_of()
+    let rec_mut: [FileRecord] = records.items.slice_mut(0u64, n_items)
+    std.tasks.par_for_chunks_mut(mut rec_mut, chunk_size) { chunk_idx, mut chunk =>
+        let base: u64 = chunk_idx * chunk_size
+        let scratch: pulse.Scratch = pulse.Scratch.new()
+        let tok_buf: Vec<u32> = Vec.with_capacity<u32>(4096u64)
+        for j in 0u64..chunk.len {
+            let orig: u64 = perm_v[base + j]
+            let it: view DiscoveredItem = items_v[orig]
+            process_one_file(it.full_path, it.display_path, exts, cfg, tok, mut scratch, mut tok_buf, mut chunk[j])
+        }
+    }
+    // Lazy fallback pass for non-UTF-8 text files (zero cost when all files are valid UTF-8)
+    let any_detect: bool = false
+    for i in 0u64..n_items {
+        if records[i].skipped && records[i].utf16_chars == NEEDS_DETECT_SENTINEL {
+            any_detect = true
+            break
+        }
+    }
+    if any_detect {
+        let enc_tables: EncodingTables = EncodingTables.load() catch {
+            AssetError { msg } => {
+                std.sys.Stdio.eprintln("bloodmix: $msg")
+                return 1u8
+            }
+        }
+        let d_scratch: pulse.Scratch = pulse.Scratch.new()
+        let d_tok_buf: Vec<u32> = Vec.with_capacity<u32>(4096u64)
+        for i in 0u64..n_items {
+            if records[i].skipped && records[i].utf16_chars == NEEDS_DETECT_SENTINEL {
+                records[i].utf16_chars = 0u64
+                let it: view DiscoveredItem = items_v[perm_v[i]]
+                let raw: Vec<u8> = std.sys.Fs.read(it.full_path) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("Warning: Failed to read file: ${it.display_path}")
+                        continue
+                    }
+                }
+                if raw.len() > cfg.max_file_size {
+                    continue
+                }
+                match decode_detected(raw.view_of(), enc_tables) {
+                    .Decoded(decoded) => {
+                        records[i].skipped = false
+                        finish_decoded_file(it.display_path, decoded.view_of(), cfg, tok, mut d_scratch, mut d_tok_buf, mut records[i])
+                    }
+                    .BinaryContent => {
+                        records[i].binary_content = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let t_proc1: u64 = std.perf.now_ns()
+
+    // 6. Restore original order (or sort by Git change count with orig_idx tie-break)
+    if cfg.git_sort_by_changes && git_counts.len() > 0u64 {
+        records.sort_by { a, b =>
+            if a.git_changes != b.git_changes {
+                a.git_changes.cmp(b.git_changes)
+            } else {
+                a.orig_idx.cmp(b.orig_idx)
+            }
+        }
+    } else {
+        records.sort_by { a, b => a.orig_idx.cmp(b.orig_idx) }
+    }
+
+    // 7. Render output (single document or split parts) & compute metrics
+    let tree_v: [u8] = tree_bytes.view_of()
+    for i in 0u64..n_items {
+        if records[i].skipped && records[i].utf16_chars == READ_ERROR_SENTINEL {
+            std.sys.Stdio.eprintln("Warning: Failed to read file: ${records[i].path}")
+            records[i].utf16_chars = 0u64
+        }
+    }
+    let rec_v: [FileRecord] = records.view_of()
+
+    let total_files: u64 = 0u64
+    let file_tokens_sum: u64 = 0u64
+    let file_chars_sum: u64 = 0u64
+    let binary_content_count: u64 = 0u64
+    let suspicious_count: u64 = 0u64
+    let scan_error_count: u64 = 0u64
+    for i in 0u64..rec_v.len {
+        if rec_v[i].binary_content { binary_content_count += 1u64 }
+        if rec_v[i].suspicious_issues > 0u64 { suspicious_count += 1u64 }
+        if !rec_v[i].scan_error.is_empty() { scan_error_count += 1u64 }
+        if !rec_v[i].skipped {
+            total_files += 1u64
+            file_tokens_sum += rec_v[i].tokens
+            file_chars_sum += rec_v[i].utf16_chars
+        }
+    }
+
+    let split_written_paths: Vec<str> = []
+    let doc_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+    let total_tokens: u64 = 0u64
+    let total_chars: u64 = 0u64
+    let t_ren1: u64 = t_proc1
+    let t_end: u64 = t_proc1
+
+    if cfg.split_output_bytes > 0u64 {
+        let parts: Vec<SplitOutputPart> = generate_split_parts(cfg, tree_file_paths.view_of(), rec_v, git_diffs, git_logs, instruction_text) catch {
+            SplitError { msg } => {
+                std.sys.Stdio.eprintln("bloodmix: $msg")
+                return 1u8
+            }
+        }
+        // Compute exact token/char totals across split parts before writing (so --token-budget guards writes)
+        for p in parts {
+            let pv: [u8] = p.content.view_of()
+            total_tokens += tok.count_ordinary(pv)
+            total_chars += utf16_len(pv)
+        }
+        if cfg.token_budget > 0u64 && total_tokens > cfg.token_budget {
+            std.sys.Stdio.eprintln("bloodmix: Packed output exceeds the token budget: ${fmt_commas_u64(total_tokens)} > ${fmt_commas_u64(cfg.token_budget)} tokens.")
+            return 1u8
+        }
+        t_ren1 = std.perf.now_ns()
+        for p in parts {
+            let wr: Result<(), str> = write_output_file_safe(p.file_path, p.content.view_of())
+            if wr is .Err(e) {
+                std.sys.Stdio.eprintln("bloodmix: $e")
+                return 1u8
+            }
+            split_written_paths.push(p.file_path.clone())
+        }
+        t_end = std.perf.now_ns()
+    } else {
+        doc_out = render_output_document(cfg, tree_v, rec_v, git_diffs, git_logs, instruction_text)
+        let doc_v: [u8] = doc_out.view_of()
+        // Fast-path wrapper tokenization for standard XML/Markdown/Plain; exact full-doc for JSON/parsable XML
+        let use_fast_wrapper: bool = (cfg.style is .Xml) && !cfg.parsable_style && cfg.files_enabled
+        if use_fast_wrapper {
+            let wrap: std.bytes.Bytes = build_xml_output_wrapper(cfg, tree_v, rec_v, git_diffs, git_logs, instruction_text)
+            total_tokens = file_tokens_sum + tok.count_ordinary(wrap.view_of())
+            total_chars = file_chars_sum + utf16_len(wrap.view_of())
+        } else {
+            total_tokens = tok.count_ordinary(doc_v)
+            total_chars = utf16_len(doc_v)
+        }
+        // Token budget check BEFORE writing output file
+        if cfg.token_budget > 0u64 && total_tokens > cfg.token_budget {
+            std.sys.Stdio.eprintln("bloodmix: Packed output exceeds the token budget: ${fmt_commas_u64(total_tokens)} > ${fmt_commas_u64(cfg.token_budget)} tokens.")
+            return 1u8
+        }
+        t_ren1 = std.perf.now_ns()
+        if cfg.stdout_mode {
+            let _ = std.sys.Stdio.write_out(doc_v) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bloodmix: failed to write output to stdout")
+                    return 1u8
+                }
+            }
+        } else {
+            let wr: Result<(), str> = write_output_file_safe(cfg.output_file_path, doc_v)
+            if wr is .Err(err_msg) {
+                std.sys.Stdio.eprintln("bloodmix: $err_msg")
+                return 1u8
+            }
+        }
+        if cfg.copy_to_clipboard {
+            if !try_copy_clipboard(doc_v) && !cfg.quiet {
+                std.sys.Stdio.eprintln("bloodmix: warning: failed to copy to clipboard (tried wl-copy, xclip, xsel)")
+            }
+        }
+        t_end = std.perf.now_ns()
+    }
+
+    if profile && !cfg.stdout_mode {
+        std.sys.Stdio.eprintln("[profile] vocab=${ms_str(t_vocab1 - t_vocab0)} discover=${ms_str(t_disc1 - t_disc0)} sort=${ms_str(t_sort1 - t_disc1)} tree=${ms_str(t_tree1 - t_sort1)} git=${ms_str(t_git1 - t_tree1)} proc+sec+tok=${ms_str(t_proc1 - t_git1)} render+tok=${ms_str(t_ren1 - t_proc1)} write=${ms_str(t_end - t_ren1)} total=${ms_str(t_end - t_start)}")
+    }
+
+    if !cfg.quiet {
+        let rep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        // Top N files by token count
+        if cfg.top_files_len > 0u64 && total_files > 0u64 {
+            let ranked: Vec<u64> = []
+            for i in 0u64..rec_v.len {
+                if !rec_v[i].skipped && rec_v[i].tokens > 0u64 {
+                    ranked.push(i)
+                }
+            }
+            ranked.sort_by { a, b => rec_v[b].tokens.cmp(rec_v[a].tokens) }
+            let lim: u64 = if ranked.len() < cfg.top_files_len { ranked.len() } else { cfg.top_files_len }
+            if lim > 0u64 {
+                rep.push_str("\nTop ${cfg.top_files_len} Files by Token Count:\n------------------------------\n")
+                for k in 0u64..lim {
+                    let idx: u64 = ranked[k]
+                    let pct10: u64 = if total_tokens > 0u64 { (rec_v[idx].tokens * 1000u64 + total_tokens / 2u64) / total_tokens } else { 0u64 }
+                    let pct_w: u64 = pct10 / 10u64
+                    let pct_f: u64 = pct10 % 10u64
+                    rep.push_str("${k + 1u64}.  ${rec_v[idx].path} (${fmt_commas_u64(rec_v[idx].tokens)} tokens, ${fmt_commas_u64(rec_v[idx].utf16_chars)} chars, ${pct_w}.${pct_f}%)\n")
+                }
+            }
+        }
+        // Token count tree
+        if cfg.token_count_tree_enabled {
+            rep.push_byte('\n')
+            rep.push_str(format_token_count_tree(rec_v, cfg.token_count_tree_threshold))
+        }
+        // Security Check section
+        if cfg.enable_security_check {
+            rep.push_str("\nSecurity Check:\n------------------\n")
+            if suspicious_count == 0u64 && scan_error_count == 0u64 {
+                rep.push_str("No suspicious files detected.\n")
+            } else {
+                let total_excluded: u64 = suspicious_count + scan_error_count
+                rep.push_str("$total_excluded suspicious file(s) detected and excluded from the output:\n")
+                let idx: u64 = 0u64
+                for i in 0u64..rec_v.len {
+                    if rec_v[i].suspicious_issues > 0u64 {
+                        idx += 1u64
+                        let ic: u64 = rec_v[i].suspicious_issues
+                        let lbl: str = if ic == 1u64 { "security issue" } else { "security issues" }
+                        rep.push_str("$idx. ${rec_v[i].path}\n   - $ic $lbl detected\n")
+                    } else if !rec_v[i].scan_error.is_empty() {
+                        idx += 1u64
+                        rep.push_str("$idx. ${rec_v[i].path}\n   - excluded (security scan error: ${rec_v[i].scan_error})\n")
+                    }
+                }
+                rep.push_str("\nThese files have been excluded from the output for security reasons.\nPlease review these files for potential sensitive information.\n")
+            }
+            if diff_wt_issues > 0u64 || diff_st_issues > 0u64 {
+                rep.push_str("\nSecurity issues found in Git diffs (still included in output):\n")
+                if diff_wt_issues > 0u64 { rep.push_str("  - Working tree changes: $diff_wt_issues issue(s) detected\n") }
+                if diff_st_issues > 0u64 { rep.push_str("  - Staged changes: $diff_st_issues issue(s) detected\n") }
+            }
+            if log_issues > 0u64 {
+                rep.push_str("\nSecurity issues found in Git logs (still included in output):\n  - Git log history: $log_issues issue(s) detected\n")
+            }
+        }
+        let total_flagged: u64 = suspicious_count + scan_error_count
+        let sec_msg: str = if !cfg.enable_security_check {
+            "Security check disabled"
+        } else if total_flagged > 0u64 {
+            "${fmt_commas_u64(total_flagged)} suspicious file(s) detected and excluded"
+        } else {
+            "No suspicious files detected"
+        }
+        let out_desc: str = if split_written_paths.len() > 0u64 {
+            "${split_written_paths[0]} ... ${split_written_paths[split_written_paths.len() - 1u64]} (${split_written_paths.len()} files)"
+        } else {
+            cfg.output_file_path.clone()
+        }
+        rep.push_str("\nPack Summary:\n----------------\n  Total Files: ${fmt_commas_u64(total_files)} files\n Total Tokens: ${fmt_commas_u64(total_tokens)} tokens\n  Total Chars: ${fmt_commas_u64(total_chars)} chars\n       Output: $out_desc\n     Security: $sec_msg\n  Binary Skipped (content): $binary_content_count\n")
+        let rep_str: str = rep.to_str() catch { std.Malformed { .. } => "" }
+        let _ = try std.sys.Stdio.write_out(rep_str)
+    }
+    0u8
+}

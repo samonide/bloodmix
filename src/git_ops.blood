@@ -1,0 +1,854 @@
+/// Git operations matching Repomix 1.19.0 (`gitCommand.js`, `gitDiffHandle.js`, `gitLogHandle.js`,
+/// `gitRemoteParse.js`): diffs, logs, and safe `--remote` / `--remote-branch` shallow cloning
+/// via `std.sys.Process` with zero shell invocation and strict URL/ref validation.
+namespace bloodmix
+
+pub struct GitDiffResult {
+    pub work_tree: str
+    pub staged: str
+}
+
+pub struct GitLogCommit {
+    pub date: str
+    pub message: str
+    pub files: Vec<str>
+}
+
+pub struct GitLogResult {
+    pub raw_log: str
+    pub commits: Vec<GitLogCommit>
+}
+
+pub struct GitRemoteSpec {
+    pub repo_url: str
+    pub branch: str
+    pub subpath: str
+    pub tree_tail: str
+}
+
+pub struct GitRemoteError {
+    pub msg: str
+}
+
+priv fn bytes_arg(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    move b
+}
+
+/// Resolves `name` using only absolute entries in `path_env`, returning the first regular file
+/// (including `#!` wrappers and symlinks) that the current user can execute (`access(X_OK)`).
+/// Relative and empty `PATH` entries are skipped so `./git` in a project folder never runs.
+/// Returns `""` if no executable match is found.
+pub fn resolve_executable_in_path(path_env: str, name: str) -> str needs { NativeAssets } {
+    if path_env.is_empty() || name.is_empty() {
+        return ""
+    }
+    let pb: [u8] = path_env
+    let start: u64 = 0u64
+    for i in 0u64..(pb.len + 1u64) {
+        if i == pb.len || pb[i] == ':' {
+            if i > start {
+                let dir: str = path_env[start..i].clone()
+                if dir.starts_with("/") {
+                    let cand: str = std.path.join(dir, name)
+                    if NativeAssets.is_executable_file(cand) != 0i32 {
+                        return move cand
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    ""
+}
+
+/// Resolves the `git` executable from absolute entries in `PATH`, respecting user wrappers
+/// (e.g. Nix, asdf, Homebrew) while ignoring relative entries such as `.`.
+pub fn resolve_git_binary() -> str needs { std.sys.Env, NativeAssets } {
+    let path_env: str = std.sys.Env.var("PATH") ?? ""
+    resolve_executable_in_path(path_env, "git")
+}
+
+/// Runs `git` with `args` using `std.sys.spawn_stdout_raw` (`ReadPipeChild`) and `stderr: .Null`,
+/// reading stdout directly with blocking `read()` and reaping once via blocking `waitpid`.
+pub fn run_git_capture_stdout(args: [str]) -> Option<str> needs { std.sys.Env, std.sys.Process, NativeAssets } {
+    let git_bin: str = resolve_git_binary()
+    if git_bin.is_empty() {
+        return .None
+    }
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity<std.bytes.Bytes>(args.len + 1u64)
+    argv.push(bytes_arg(git_bin))
+    for a in args {
+        argv.push(bytes_arg(a))
+    }
+    let raw_cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv: move argv
+        cwd: ""
+        env: .None
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Inherit
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child_res: Result<std.sys.ReadPipeChild, std.sys.IoError> = try std.sys.spawn_stdout_raw(raw_cmd, opts)
+    match move child_res {
+        .Err(_) => .None
+        .Ok(rc) => {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+            let read_ok: bool = true
+            loop {
+                let got_res: Result<u64, std.sys.IoError> = try std.sys.ReadPipeChild.read_some(mut rc, mut buf)
+                match got_res {
+                    .Ok(n) => {
+                        if n == 0u64 { break }
+                    }
+                    .Err(_) => {
+                        read_ok = false
+                        break
+                    }
+                }
+            }
+            if !read_ok {
+                std.sys.ReadPipeChild.abort(move rc)
+                return .None
+            }
+            let exit_res: Result<std.sys.Exit, std.sys.IoError> = try std.sys.ReadPipeChild.close(move rc)
+            match exit_res {
+                .Ok(std.sys.Exit.Code { code }) => {
+                    if code != 0u8 {
+                        return .None
+                    }
+                    .Some(std.text.from_utf8_lossy(buf.view_of()))
+                }
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn is_git_repo(dir: str) -> bool needs { std.sys.Env, std.sys.Process, NativeAssets } {
+    let args: [str; 6] = ["-C", dir.clone(), "-c", "core.fsmonitor=", "rev-parse", "--is-inside-work-tree"]
+    match run_git_capture_stdout(args) {
+        .Some(out) => out.trim() == "true"
+        .None => false
+    }
+}
+
+priv fn exec_git_diff_one(dir: str, staged: bool) -> str needs { std.sys.Env, std.sys.Process, NativeAssets } {
+    let args: Vec<str> = [
+        "-C", dir.clone(),
+        "-c", "core.fsmonitor=",
+        "-c", "core.quotePath=false",
+        "diff",
+        "--no-color",
+    ]
+    if staged {
+        args.push("--cached")
+    }
+    args.push("--no-ext-diff")
+    args.push("--no-textconv")
+    run_git_capture_stdout(args.view_of()) ?? ""
+}
+
+pub fn fetch_git_diffs(dir: str) -> GitDiffResult needs { std.sys.Env, std.sys.Process, NativeAssets } {
+    if !is_git_repo(dir) {
+        return GitDiffResult { work_tree: "", staged: "" }
+    }
+    let work_tree: str = exec_git_diff_one(dir, false)
+    let staged: str = exec_git_diff_one(dir, true)
+    GitDiffResult { work_tree, staged }
+}
+
+pub fn parse_git_log_raw(raw: str) -> Vec<GitLogCommit> {
+    let commits: Vec<GitLogCommit> = []
+    if raw.trim().is_empty() {
+        return move commits
+    }
+    let b: [u8] = raw
+    let n: u64 = b.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || b[i] == 0u8 {
+            if i > start {
+                let entry: str = raw[start..i].clone()
+                let lines: Vec<str> = entry.lines()
+                let first_found: bool = false
+                let date: str = ""
+                let msg: str = ""
+                let files: Vec<str> = []
+                for ln in lines {
+                    let t: str = ln.trim()
+                    if t.is_empty() { continue }
+                    if !first_found {
+                        let lb: [u8] = ln
+                        let pipe: u64 = lb.len
+                        for k in 0u64..lb.len {
+                            if lb[k] == '|' { pipe = k; break }
+                        }
+                        if pipe < lb.len {
+                            date = ln[0..pipe].clone()
+                            msg = ln[(pipe + 1u64)..lb.len].clone()
+                            first_found = true
+                        }
+                    } else {
+                        files.push(ln.clone())
+                    }
+                }
+                if first_found {
+                    commits.push(GitLogCommit { date, message: msg, files })
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    move commits
+}
+
+pub fn fetch_git_logs(dir: str, max_commits: u64) -> GitLogResult needs { std.sys.Env, std.sys.Process, NativeAssets } {
+    if !is_git_repo(dir) {
+        return GitLogResult { raw_log: "", commits: [] }
+    }
+    let args: [str; 15] = [
+        "-C", dir.clone(),
+        "-c", "core.fsmonitor=",
+        "-c", "core.quotePath=false",
+        "log",
+        "--no-show-signature",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--pretty=format:%x00%ad|%s",
+        "--date=iso",
+        "--name-only",
+        "-n", "$max_commits",
+    ]
+    let raw: str = run_git_capture_stdout(args) ?? ""
+    if raw.is_empty() {
+        return GitLogResult { raw_log: "", commits: [] }
+    }
+    let commits: Vec<GitLogCommit> = parse_git_log_raw(raw)
+    GitLogResult { raw_log: raw, commits }
+}
+
+// ---------- Remote URL / ref validation & safe shallow clone ----------
+
+priv fn has_control_or_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_owner_repo_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '-' || c == '_' || c == '.'
+}
+
+priv fn is_valid_shorthand_seg(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.starts_with("-") {
+        return false
+    }
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if !is_valid_owner_repo_char(b[i]) { return false }
+    }
+    true
+}
+
+priv fn is_valid_host_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '.' || c == '_' || c == '-'
+}
+
+pub fn validate_remote_subpath(subpath: str) fails { GitRemoteError } {
+    if subpath.is_empty() {
+        return
+    }
+    let b: [u8] = subpath
+    if b[0] == '/' {
+        fail GitRemoteError { msg: "Invalid remote subpath: must be relative." }
+    }
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '\\' || c == '%' {
+            fail GitRemoteError { msg: "Invalid remote subpath: disallowed character." }
+        }
+    }
+    let s0: u64 = 0u64
+    for i in 0u64..(b.len + 1u64) {
+        if i == b.len || b[i] == '/' {
+            let seg_len: u64 = i - s0
+            if seg_len == 0u64 {
+                fail GitRemoteError { msg: "Invalid remote subpath: empty path segment." }
+            }
+            if seg_len == 1u64 && b[s0] == '.' {
+                fail GitRemoteError { msg: "Invalid remote subpath: '.' segment is not allowed." }
+            }
+            if seg_len == 2u64 && b[s0] == '.' && b[s0 + 1u64] == '.' {
+                fail GitRemoteError { msg: "Invalid remote subpath: '..' traversal is not allowed." }
+            }
+            s0 = i + 1u64
+        }
+    }
+}
+
+/// Resolves `subpath` inside `clone_root` after cloning and verifies the canonical path
+/// (with all symlinks resolved) stays strictly within `clone_root`.
+pub fn resolve_remote_target_within_clone(clone_root: str, subpath: str) -> str needs { std.sys.Fs } fails { GitRemoteError } {
+    validate_remote_subpath(subpath)?
+    let canon_root: str = std.sys.Fs.resolve(clone_root) catch {
+        std.sys.IoError { .. } => fail GitRemoteError { msg: "Failed to resolve cloned repository root." }
+    }
+    if subpath.is_empty() {
+        return move canon_root
+    }
+    let joined: str = std.path.join(canon_root, subpath)
+    let canon_target: str = std.sys.Fs.resolve(joined) catch {
+        std.sys.IoError { .. } => fail GitRemoteError { msg: "Remote subpath does not exist inside cloned repository." }
+    }
+    let inside: bool = if canon_target == canon_root {
+        true
+    } else if canon_root == "/" {
+        canon_target.starts_with("/")
+    } else {
+        canon_target.starts_with("${canon_root}/")
+    }
+    if !inside {
+        fail GitRemoteError { msg: "Invalid remote subpath: resolved path escapes cloned repository." }
+    }
+    move canon_target
+}
+
+pub fn validate_git_url(url: str) fails { GitRemoteError } {
+    if url.is_empty() || has_control_or_ws(url) {
+        fail GitRemoteError { msg: "Invalid remote repository URL." }
+    }
+    if url.starts_with("-") {
+        fail GitRemoteError { msg: "Invalid remote repository URL: must not start with '-'." }
+    }
+    if url.contains("--upload-pack") || url.contains("--receive-pack")
+        || url.contains("--config") || url.contains("--exec")
+    {
+        fail GitRemoteError { msg: "Invalid repository URL: contains disallowed git option." }
+    }
+    if url.starts_with("git@") {
+        let b: [u8] = url
+        let colon: u64 = b.len
+        for i in 4u64..b.len {
+            if b[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon >= b.len || colon <= 4u64 {
+            fail GitRemoteError { msg: "Invalid git@ repository URL: expected git@<host>:<path>." }
+        }
+        let host: [u8] = b[4..colon]
+        if host[0] == '-' {
+            fail GitRemoteError { msg: "Invalid git@ repository host: must not start with '-'." }
+        }
+        for i in 0u64..host.len {
+            if !is_valid_host_char(host[i]) {
+                fail GitRemoteError { msg: "Invalid git@ repository host." }
+            }
+        }
+        let repo_path: str = url[(colon + 1u64)..b.len].clone()
+        if repo_path.is_empty() || repo_path.starts_with("-") || repo_path.contains("..") || repo_path.contains("\\") {
+            fail GitRemoteError { msg: "Invalid git@ repository path." }
+        }
+        return
+    }
+    if url.starts_with("https://") {
+        let rest: str = url[8..url.len()].clone()
+        let rb: [u8] = rest
+        let auth_end: u64 = rb.len
+        for i in 0u64..rb.len {
+            if rb[i] == '/' || rb[i] == '?' || rb[i] == '#' {
+                auth_end = i
+                break
+            }
+        }
+        if auth_end == 0u64 || auth_end >= rb.len || rb[auth_end] != '/' || auth_end + 1u64 >= rb.len {
+            fail GitRemoteError { msg: "Invalid HTTPS repository URL." }
+        }
+        let auth: str = rest[0..auth_end].clone()
+        if auth.contains("@") {
+            fail GitRemoteError { msg: "Invalid HTTPS repository URL: embedded credentials are not allowed." }
+        }
+        if auth.starts_with("-") || auth.contains("\\") {
+            fail GitRemoteError { msg: "Invalid HTTPS repository host." }
+        }
+        let host_part: str = strip_authority_port(auth)?
+        let host_low: str = host_part.lower()
+        while host_low.ends_with(".") && host_low.len() > 1u64 {
+            host_low = host_low[0..(host_low.len() - 1u64)].clone()
+        }
+        if host_low == "100.100.100.200" || host_low == "metadata.google.internal"
+            || host_low.starts_with("169.254.") || host_low.contains("169.254.")
+            || host_low == "fd00:ec2::254" || host_low.contains("fd00:ec2::254")
+            || host_low.contains("a9fe:")
+        {
+            fail GitRemoteError { msg: "Invalid HTTPS repository host: metadata endpoint is not allowed." }
+        }
+        return
+    }
+    fail GitRemoteError { msg: "Invalid URL protocol: remote URL must start with 'https://' or 'git@'." }
+}
+
+priv fn strip_authority_port(auth: str) -> str fails { GitRemoteError } {
+    let ab: [u8] = auth
+    if ab.len == 0u64 {
+        fail GitRemoteError { msg: "Invalid HTTPS repository host." }
+    }
+    if ab[0] == '[' {
+        let close: u64 = ab.len
+        for i in 1u64..ab.len {
+            if ab[i] == ']' {
+                close = i
+                break
+            }
+        }
+        if close >= ab.len || close <= 1u64 {
+            fail GitRemoteError { msg: "Invalid HTTPS repository IPv6 host." }
+        }
+        if close + 1u64 < ab.len {
+            if ab[close + 1u64] != ':' || close + 2u64 >= ab.len {
+                fail GitRemoteError { msg: "Invalid HTTPS repository host port." }
+            }
+            for i in (close + 2u64)..ab.len {
+                if ab[i] < '0' || ab[i] > '9' {
+                    fail GitRemoteError { msg: "Invalid HTTPS repository host port." }
+                }
+            }
+        }
+        return auth[1..close].clone()
+    }
+    let colon: u64 = ab.len
+    for i in 0u64..ab.len {
+        if ab[i] == ':' {
+            colon = i
+            break
+        }
+    }
+    if colon < ab.len {
+        if colon == 0u64 || colon + 1u64 >= ab.len {
+            fail GitRemoteError { msg: "Invalid HTTPS repository host port." }
+        }
+        for i in (colon + 1u64)..ab.len {
+            if ab[i] < '0' || ab[i] > '9' {
+                fail GitRemoteError { msg: "Invalid HTTPS repository host port." }
+            }
+        }
+        return auth[0..colon].clone()
+    }
+    auth.clone()
+}
+
+pub fn validate_git_ref(ref_name: str) fails { GitRemoteError } {
+    if ref_name.is_empty() || has_control_or_ws(ref_name) {
+        fail GitRemoteError { msg: "Invalid branch or ref name." }
+    }
+    if ref_name.starts_with("-") {
+        fail GitRemoteError { msg: "Invalid branch or ref name: must not start with '-': $ref_name" }
+    }
+    if ref_name.contains("..") || ref_name.contains("~") || ref_name.contains("^") || ref_name.contains(":") {
+        fail GitRemoteError { msg: "Invalid branch or ref name: $ref_name" }
+    }
+}
+
+/// Parses `--remote` value (`owner/repo`, `https://github.com/owner/repo[/tree/branch[/subpath]]`,
+/// `https://...`, or `git@...`) and validates URL and branch.
+pub fn parse_remote_spec(remote_val: str, branch_override: str) -> GitRemoteSpec fails { GitRemoteError } {
+    let val: str = remote_val.trim()
+    if val.is_empty() || has_control_or_ws(val) {
+        fail GitRemoteError { msg: "Invalid remote repository URL or shorthand (owner/repo)." }
+    }
+    let repo_url: str = ""
+    let branch: str = ""
+    let subpath: str = ""
+    let tree_tail: str = ""
+
+    if val.starts_with("https://") || val.starts_with("git@") {
+        // Handle GitHub /tree/<branch>[/<subpath>] or /commit/<sha> URLs
+        if val.starts_with("https://github.com/") || val.starts_with("https://www.github.com/") {
+            let prefix_len: u64 = if val.starts_with("https://www.github.com/") { 23u64 } else { 19u64 }
+            let rest: str = val[prefix_len..val.len()].clone()
+            // Split path segments
+            let segs: Vec<str> = []
+            let rb: [u8] = rest
+            let s0: u64 = 0u64
+            for k in 0u64..(rb.len + 1u64) {
+                if k == rb.len || rb[k] == '/' {
+                    if k > s0 { segs.push(rest[s0..k].clone()) }
+                    s0 = k + 1u64
+                }
+            }
+            if segs.len() < 2u64 {
+                fail GitRemoteError { msg: "Invalid GitHub repository URL." }
+            }
+            let owner: str = segs[0]
+            let repo_raw: str = segs[1]
+            let repo: str = if repo_raw.ends_with(".git") { repo_raw[0..(repo_raw.len() - 4u64)].clone() } else { repo_raw.clone() }
+            if !is_valid_shorthand_seg(owner) || !is_valid_shorthand_seg(repo) {
+                fail GitRemoteError { msg: "Invalid owner/repo in GitHub URL." }
+            }
+            repo_url = "https://github.com/${owner}/${repo}.git"
+            if segs.len() >= 4u64 && (segs[2] == "tree" || segs[2] == "commit") {
+                let tail_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                for m in 3u64..segs.len() {
+                    if m > 3u64 { tail_buf.push_byte('/') }
+                    tail_buf.push_str(segs[m])
+                }
+                let raw_tail: str = tail_buf.to_str() catch { std.Malformed { .. } => fail GitRemoteError { msg: "Invalid remote path encoding." } }
+                validate_remote_subpath(raw_tail)?
+
+                if !branch_override.is_empty() {
+                    branch = branch_override.clone()
+                    if raw_tail == branch_override {
+                        subpath = ""
+                    } else if raw_tail.starts_with("${branch_override}/") {
+                        subpath = raw_tail[(branch_override.len() + 1u64)..raw_tail.len()].clone()
+                    } else {
+                        subpath = ""
+                    }
+                } else {
+                    branch = segs[3].clone()
+                    if segs.len() > 4u64 {
+                        let sp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                        for m in 4u64..segs.len() {
+                            if m > 4u64 { sp.push_byte('/') }
+                            sp.push_str(segs[m])
+                        }
+                        subpath = sp.to_str() catch { std.Malformed { .. } => fail GitRemoteError { msg: "Invalid remote subpath encoding." } }
+                        validate_remote_subpath(subpath)?
+                        if segs[2] == "tree" {
+                            tree_tail = raw_tail
+                        }
+                    }
+                }
+            }
+        } else {
+            repo_url = val.clone()
+        }
+    } else {
+        // Shorthand: owner/repo
+        let slash: u64 = val.len()
+        let vb: [u8] = val
+        let slash_count: u64 = 0u64
+        for k in 0u64..vb.len {
+            if vb[k] == '/' {
+                slash = k
+                slash_count += 1u64
+            }
+        }
+        if slash_count != 1u64 || slash == 0u64 || slash + 1u64 >= vb.len {
+            fail GitRemoteError { msg: "Invalid remote repository URL or shorthand (owner/repo)." }
+        }
+        let owner: str = val[0..slash].clone()
+        let repo: str = val[(slash + 1u64)..vb.len].clone()
+        if !is_valid_shorthand_seg(owner) || !is_valid_shorthand_seg(repo) {
+            fail GitRemoteError { msg: "Invalid owner/repo shorthand." }
+        }
+        repo_url = "https://github.com/${owner}/${repo}.git"
+    }
+
+    if !branch_override.is_empty() {
+        branch = branch_override.clone()
+        tree_tail = ""
+    }
+    validate_git_url(repo_url)?
+    validate_remote_subpath(subpath)?
+    if !branch.is_empty() {
+        validate_git_ref(branch)?
+    }
+    GitRemoteSpec { repo_url, branch, subpath, tree_tail }
+}
+
+/// Resolves an ambiguous GitHub `/tree/<tail>` path (which may contain a branch name with slashes,
+/// e.g. `feat/foo` or `feat/foo/src`) against known remote refs, picking the longest matching ref.
+pub fn resolve_tree_tail_against_refs(spec: GitRemoteSpec, refs: [str]) -> GitRemoteSpec fails { GitRemoteError } {
+    if spec.tree_tail.is_empty() {
+        return GitRemoteSpec {
+            repo_url: spec.repo_url.clone(),
+            branch: spec.branch.clone(),
+            subpath: spec.subpath.clone(),
+            tree_tail: "",
+        }
+    }
+    let best_ref: str = ""
+    for r in refs {
+        if r.is_empty() { continue }
+        let matches: bool = (spec.tree_tail == r) || spec.tree_tail.starts_with("${r}/")
+        if matches && r.len() > best_ref.len() {
+            best_ref = r.clone()
+        }
+    }
+    if best_ref.is_empty() {
+        fail GitRemoteError { msg: "Could not resolve remote branch from '/tree/${spec.tree_tail}'; specify --remote-branch <branch> explicitly." }
+    }
+    let new_subpath: str = if spec.tree_tail == best_ref {
+        ""
+    } else {
+        spec.tree_tail[(best_ref.len() + 1u64)..spec.tree_tail.len()].clone()
+    }
+    validate_git_ref(best_ref)?
+    validate_remote_subpath(new_subpath)?
+    GitRemoteSpec {
+        repo_url: spec.repo_url.clone(),
+        branch: best_ref,
+        subpath: new_subpath,
+        tree_tail: "",
+    }
+}
+
+priv fn parse_ls_remote_refs(stdout: str) -> Vec<str> {
+    let refs: Vec<str> = []
+    for line in stdout.lines() {
+        let lb: [u8] = line
+        let tab: u64 = lb.len
+        for i in 0u64..lb.len {
+            if lb[i] == '\t' { tab = i; break }
+        }
+        if tab + 1u64 >= lb.len { continue }
+        let ref_full: str = line[(tab + 1u64)..lb.len].trim()
+        if ref_full.ends_with("^{}") {
+            ref_full = ref_full[0..(ref_full.len() - 3u64)].clone()
+        }
+        if ref_full.starts_with("refs/heads/") {
+            refs.push(ref_full[11..ref_full.len()].clone())
+        } else if ref_full.starts_with("refs/tags/") {
+            refs.push(ref_full[10..ref_full.len()].clone())
+        }
+    }
+    move refs
+}
+
+/// Queries remote refs when a GitHub `/tree/<a/b/...>` URL without `--remote-branch` could be
+/// a branch name with slashes, matching Repomix's `getRemoteRefs` + `parseRemoteValue` behavior.
+pub fn resolve_remote_spec_refs(spec: GitRemoteSpec) -> GitRemoteSpec needs { std.sys.Env, std.sys.Process, NativeAssets } fails { GitRemoteError } {
+    if spec.tree_tail.is_empty() {
+        return GitRemoteSpec {
+            repo_url: spec.repo_url.clone(),
+            branch: spec.branch.clone(),
+            subpath: spec.subpath.clone(),
+            tree_tail: "",
+        }
+    }
+    validate_git_url(spec.repo_url)?
+    let a_ls: [str; 5] = ["ls-remote", "--heads", "--tags", "--", spec.repo_url.clone()]
+    let out: str = run_git_checked_stdout(a_ls)?
+    let refs: Vec<str> = parse_ls_remote_refs(out)
+    resolve_tree_tail_against_refs(spec, refs.view_of())?
+}
+
+priv fn ascii_eq_fold(b: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len > b.len {
+        return false
+    }
+    for k in 0u64..lb.len {
+        let c: u8 = b[pos + k]
+        let lower_c: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lower_c != lb[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// Sanitizes git stderr/stdout before displaying to the user, redacting any embedded URL
+/// credentials (`scheme://user[:pass]@host`) or `Bearer`/`Basic` authorization tokens
+/// (case-insensitive), stripping terminal escape and control characters, and capping length.
+pub fn sanitize_git_error(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let b: [u8] = trimmed
+    let n: u64 = b.len
+    let max_len: u64 = 500u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if n < max_len { n } else { max_len + 8u64 })
+    let i: u64 = 0u64
+    let truncated: bool = false
+    while i < n {
+        // Strip ANSI escape sequences (CSI, OSC, and 2-byte ESC sequences)
+        if b[i] == 0x1bu8 {
+            i += 1u64
+            if i < n && b[i] == '[' {
+                i += 1u64
+                while i < n && !(b[i] >= 0x40u8 && b[i] <= 0x7eu8) {
+                    i += 1u64
+                }
+                if i < n { i += 1u64 }
+            } else if i < n && b[i] == ']' {
+                i += 1u64
+                while i < n {
+                    if b[i] == 0x07u8 { i += 1u64; break }
+                    if b[i] == 0x1bu8 && i + 1u64 < n && b[i + 1u64] == '\\' { i += 2u64; break }
+                    i += 1u64
+                }
+            } else if i < n {
+                i += 1u64
+            }
+            continue
+        }
+        // Strip ASCII control characters (except '\n') and DEL
+        if (b[i] < 0x20u8 && b[i] != '\n') || b[i] == 0x7fu8 {
+            i += 1u64
+            continue
+        }
+        // Strip UTF-8 C1 control characters (U+0080..U+009F: 0xC2 0x80..0x9F)
+        if b[i] == 0xc2u8 && i + 1u64 < n && b[i + 1u64] >= 0x80u8 && b[i + 1u64] <= 0x9fu8 {
+            i += 2u64
+            continue
+        }
+        // Detect "://" and redact any userinfo before '@' in the authority segment.
+        if i + 2u64 < n && b[i] == ':' && b[i + 1u64] == '/' && b[i + 2u64] == '/' {
+            if out.len() + 3u64 > max_len { truncated = true; break }
+            out.push_str("://")
+            i += 3u64
+            let auth_start: u64 = i
+            let at_pos: u64 = n
+            let j: u64 = i
+            while j < n {
+                let c: u8 = b[j]
+                if c == '/' || c == '?' || c == '#' || c <= 0x20u8 || c == '\'' || c == '"' || c == '>' {
+                    break
+                }
+                if c == '@' {
+                    at_pos = j
+                }
+                j += 1u64
+            }
+            if at_pos < j {
+                if out.len() + 11u64 > max_len { truncated = true; break }
+                out.push_str("[REDACTED]@")
+                i = at_pos + 1u64
+            } else {
+                i = auth_start
+            }
+            continue
+        }
+        // Redact "Bearer <tok>" or "Basic <tok>" in any letter case
+        let is_bearer: bool = ascii_eq_fold(b, i, "bearer ")
+        let is_basic: bool = !is_bearer && ascii_eq_fold(b, i, "basic ")
+        if is_bearer || is_basic {
+            let plen: u64 = if is_bearer { 7u64 } else { 6u64 }
+            if out.len() + plen + 10u64 > max_len { truncated = true; break }
+            out.push_str(trimmed[i..(i + plen)])
+            out.push_str("[REDACTED]")
+            i += plen
+            while i < n && b[i] > 0x20u8 && b[i] != '\'' && b[i] != '"' {
+                i += 1u64
+            }
+            continue
+        }
+        if out.len() >= max_len {
+            truncated = true
+            break
+        }
+        // Copy a full UTF-8 sequence when checking cap so we don't split a codepoint
+        let step: u64 = if b[i] < 0x80u8 { 1u64 }
+            else if (b[i] & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b[i] & 0xf0u8) == 0xe0u8 { 3u64 }
+            else if (b[i] & 0xf8u8) == 0xf0u8 { 4u64 }
+            else { 1u64 }
+        if i + step > n { step = n - i }
+        if out.len() + step > max_len {
+            truncated = true
+            break
+        }
+        for s in 0u64..step {
+            out.push_byte(b[i + s])
+        }
+        i += step
+    }
+    if truncated {
+        out.push_str("...")
+    }
+    out.to_str() catch { std.Malformed { .. } => "git command failed" }
+}
+
+priv fn run_git_checked_stdout(args: [str]) -> str needs { std.sys.Env, std.sys.Process, NativeAssets } fails { GitRemoteError } {
+    let path_env: str = std.sys.Env.var("PATH") ?? ""
+    let git_bin: str = resolve_executable_in_path(path_env, "git")
+    if git_bin.is_empty() {
+        fail GitRemoteError { msg: "failed to execute git (is git installed?)" }
+    }
+    let env_bin: str = resolve_executable_in_path(path_env, "env")
+    if env_bin.is_empty() && NativeAssets.is_executable_file("/usr/bin/env") != 0i32 {
+        env_bin = "/usr/bin/env"
+    }
+    let cmd: std.sys.Command = if !env_bin.is_empty() {
+        let c: std.sys.Command = std.sys.command(env_bin)
+        std.sys.arg(mut c, "GIT_TERMINAL_PROMPT=0")
+        std.sys.arg(mut c, "GCM_INTERACTIVE=never")
+        std.sys.arg(mut c, git_bin)
+        c
+    } else {
+        std.sys.command(git_bin)
+    }
+    cmd.timeout_ns = 30_000_000_000u64
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail GitRemoteError { msg: "failed to execute git (is git installed?)" }
+        std.sys.Nonzero { output } => {
+            let raw_err: str = if !output.stderr.trim().is_empty() { output.stderr } else { output.stdout }
+            let clean: str = sanitize_git_error(raw_err)
+            if clean.is_empty() {
+                fail GitRemoteError { msg: "git command failed" }
+            }
+            fail GitRemoteError { msg: "git command failed: $clean" }
+        }
+    }
+    out.stdout
+}
+
+priv fn run_git_checked(args: [str]) needs { std.sys.Env, std.sys.Process, NativeAssets } fails { GitRemoteError } {
+    let _ = run_git_checked_stdout(args)?
+}
+
+/// Safely shallow-clones a validated remote repository into `dest_dir` with zero shell usage,
+/// removing `.git` afterwards to match Repomix's `execGitShallowClone`.
+pub fn clone_remote_into(spec: GitRemoteSpec, dest_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, NativeAssets } fails { GitRemoteError } {
+    validate_git_url(spec.repo_url)?
+    if !spec.branch.is_empty() {
+        validate_git_ref(spec.branch)?
+        let a_init: [str; 3] = ["-C", dest_dir.clone(), "init"]
+        run_git_checked(a_init)?
+        let a_rem: [str; 7] = ["-C", dest_dir.clone(), "remote", "add", "--", "origin", spec.repo_url.clone()]
+        run_git_checked(a_rem)?
+        let a_fetch: [str; 8] = ["-C", dest_dir.clone(), "fetch", "--depth", "1", "origin", "--end-of-options", spec.branch.clone()]
+        let fetched: bool = match try run_git_checked(a_fetch) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+        if fetched {
+            let a_co: [str; 4] = ["-C", dest_dir.clone(), "checkout", "FETCH_HEAD"]
+            run_git_checked(a_co)?
+        } else {
+            // Fallback for full/short commit SHA not fetchable directly at depth 1
+            let a_full: [str; 4] = ["-C", dest_dir.clone(), "fetch", "origin"]
+            run_git_checked(a_full)?
+            let a_co2: [str; 5] = ["-C", dest_dir.clone(), "checkout", "--end-of-options", spec.branch.clone()]
+            run_git_checked(a_co2)?
+        }
+    } else {
+        let a_clone: [str; 6] = ["clone", "--depth", "1", "--", spec.repo_url.clone(), dest_dir.clone()]
+        run_git_checked(a_clone)?
+    }
+    let git_dir: str = std.path.join(dest_dir, ".git")
+    std.sys.Fs.remove_tree(git_dir) catch { std.sys.IoError { .. } => {} }
+}
